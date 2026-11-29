@@ -306,9 +306,9 @@ class TestFrontendMainFlowBound(unittest.TestCase):
         """
         html = _read_index()
         # 只查左栏快照渲染用到的 id，范围可控、误报低。
-        for pid in ("present", "scene-line", "states", "locations", "secrets"):
+        for pid in ("present", "scene-line", "secrets"):
             self.assertIn('id="%s"' % pid, html, "左栏缺少 #%s 容器" % pid)
-        for pid in ("actions", "goals", "facts"):
+        for pid in ("actions", "goals", "facts", "states", "locations"):
             self.assertNotIn(
                 'id="%s"' % pid, html,
                 "#%s 已随面板移除，若 JS 仍在引用会导致渲染抛错" % pid,

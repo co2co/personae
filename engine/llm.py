@@ -8,11 +8,79 @@
 
 import json
 import os
+import threading
+from contextlib import nullcontext
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 
 CONFIG_FILE = Path(__file__).parent / "data" / "config.json"
+
+_STORE_LOCK = threading.RLock()
+_ENDPOINT_LOCKS = {}
+_ENDPOINT_LOCKS_GUARD = threading.Lock()
+_ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_GET = requests.get
+
+DEFAULT_PROFILE_NAME = "默认"
+MAX_PROFILE_NAME_LEN = 40
+API_KEY_MASK = "••••••••"
+
+
+class ConflictError(ValueError):
+    """资源冲突（重名或使用中锁定，对应 HTTP 409）。"""
+
+
+# 固定职能实体清单（精简为 3 个高频核心槽位，降低配置心智负担）
+ENTITY_SPECS = [
+    {
+        "id": "narrator",
+        "label": "主叙事写手",
+        "desc": "每轮群像小说体散文渲染与收官总结（建议强文笔模型，max_tokens >= 4096）",
+        "recommended": {"temperature": 0.9, "max_tokens": 4096, "think": "auto"},
+    },
+    {
+        "id": "character_default",
+        "label": "角色通用默认",
+        "desc": "所有剧本角色的默认决策脑（换新剧本自动继承，无需逐个重配；建议高速模型、关闭思考）",
+        "recommended": {"temperature": 0.8, "max_tokens": 512, "think": "off"},
+    },
+    {
+        "id": "chronicler",
+        "label": "结构化记账与工具",
+        "desc": "幕后纪官簿记、开局称呼推导与剧本一键提炼（建议低温稳定模型，关闭思考）",
+        "recommended": {"temperature": 0.25, "max_tokens": 2048, "think": "off"},
+    },
+]
+ENTITY_LABELS = {s["id"]: s["label"] for s in ENTITY_SPECS}
+
+
+def char_entity_id(world_name, char_name):
+    """生成带剧本命名空间的角色实体 ID，防止多剧本同名角色互相覆盖绑定。"""
+    w = str(world_name or "default").strip() or "default"
+    c = str(char_name or "").strip()
+    return f"char:{w}:{c}"
+
+
+def entity_display_label(entity_id):
+    """返回人类可读的实体展示名（全局职能名或角色名）。"""
+    if not entity_id:
+        return "主 LLM"
+    if entity_id in ENTITY_LABELS:
+        return ENTITY_LABELS[entity_id]
+    s = str(entity_id)
+    if s.startswith("char:"):
+        parts = s.split(":", 2)
+        if len(parts) == 3 and parts[2]:
+            return f"角色·{parts[2]}（{parts[1]}）"
+    return s
+
+_PROFILE_FIELDS = (
+    "base_url", "api_key", "model", "max_tokens", "temperature",
+    "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty",
+    "enable_thinking",
+)
 
 DEFAULTS = {
     "base_url": "http://127.0.0.1:1234/v1",
@@ -88,6 +156,52 @@ def _clean_providers(raw):
     return clean
 
 
+def _is_local_url(url):
+    """判断 URL 是否指向本机地址（自动绕过系统代理，防 502 劫持）。"""
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    return (
+        host in ("localhost", "::1", "0.0.0.0")
+        or host.startswith("127.")
+        or host.startswith("0.")
+    )
+
+
+def _http_get(url, **kwargs):
+    """带本地代理绕过的 GET（兼容测试 monkeypatch requests.get）。"""
+    if _is_local_url(url) and requests.get is _ORIG_REQUESTS_GET:
+        with requests.Session() as sess:
+            sess.trust_env = False
+            return sess.get(url, **kwargs)
+    return requests.get(url, **kwargs)
+
+
+def _http_post(url, **kwargs):
+    """带本地代理绕过的 POST（兼容测试 monkeypatch requests.post）。"""
+    if _is_local_url(url) and requests.post is _ORIG_REQUESTS_POST:
+        sess = requests.Session()
+        sess.trust_env = False
+        return sess.post(url, **kwargs)
+    return requests.post(url, **kwargs)
+
+
+def local_endpoint_lock(base_url):
+    """单槽位本地推理引擎串行锁：非本地 URL 返回无开销空上下文。"""
+    if not _is_local_url(base_url):
+        return nullcontext()
+    key = str(base_url or "").strip().rstrip("/").lower()
+    with _ENDPOINT_LOCKS_GUARD:
+        lock = _ENDPOINT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ENDPOINT_LOCKS[key] = lock
+        return lock
+
+
 def _file_config():
     try:
         return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
@@ -95,112 +209,494 @@ def _file_config():
         return {}
 
 
+def _clamp(val, lo, hi):
+    return max(lo, min(hi, val))
+
+
+def _normalize_profile(raw, existing_api_key=""):
+    """把单个档案 dict 规范化为完整连接与默认生成参数。"""
+    src = raw if isinstance(raw, dict) else {}
+    api_key = src.get("api_key")
+    if api_key == API_KEY_MASK:
+        api_key = existing_api_key
+    elif api_key is None:
+        api_key = DEFAULTS["api_key"]
+    else:
+        api_key = str(api_key)
+
+    return {
+        "base_url": str(src.get("base_url") if src.get("base_url") is not None else DEFAULTS["base_url"]).strip(),
+        "api_key": api_key,
+        "model": str(src.get("model") if src.get("model") is not None else DEFAULTS["model"]).strip(),
+        "max_tokens": int(_clamp(_num(src.get("max_tokens"), "max_tokens", int), 1, 131072)),
+        "temperature": float(_clamp(_num(src.get("temperature"), "temperature", float), 0.0, 2.0)),
+        "top_p": float(_clamp(_num(src.get("top_p"), "top_p", float), 0.0, 1.0)),
+        "top_k": int(_clamp(_num(src.get("top_k"), "top_k", int), 0, 1000)),
+        "min_p": float(_clamp(_num(src.get("min_p"), "min_p", float), 0.0, 1.0)),
+        "frequency_penalty": float(_clamp(_num(src.get("frequency_penalty"), "frequency_penalty", float), -2.0, 2.0)),
+        "presence_penalty": float(_clamp(_num(src.get("presence_penalty"), "presence_penalty", float), -2.0, 2.0)),
+        "enable_thinking": bool(src.get("enable_thinking", DEFAULTS["enable_thinking"])),
+    }
+
+
+def _normalize_opt_float(val, lo, hi):
+    if val is None or val == "":
+        return None
+    try:
+        return float(_clamp(float(val), lo, hi))
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_opt_int(val, lo, hi):
+    if val is None or val == "":
+        return None
+    try:
+        return int(_clamp(int(val), lo, hi))
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_opt_think(val):
+    if val is None or val == "":
+        return None
+    s = str(val).strip().lower()
+    return s if s in ("auto", "on", "off") else None
+
+
+def _normalize_binding(raw, main_name):
+    src = raw if isinstance(raw, dict) else {}
+    same_llm = bool(src.get("same_llm", True))
+    profile = str(src.get("profile") or main_name).strip() or main_name
+    return {
+        "same_llm": same_llm,
+        "profile": profile,
+        "temperature": _normalize_opt_float(src.get("temperature"), 0.0, 2.0),
+        "max_tokens": _normalize_opt_int(src.get("max_tokens"), 1, 131072),
+        "think": _normalize_opt_think(src.get("think")),
+    }
+
+
+def _normalize_store(raw):
+    """将磁盘原始配置（含旧版扁平配置）规范化为 Schema v2 store。"""
+    src = dict(raw) if isinstance(raw, dict) else {}
+    raw_profiles = src.get("profiles")
+    profiles = {}
+    if isinstance(raw_profiles, dict) and raw_profiles:
+        for name, pcfg in raw_profiles.items():
+            clean_name = str(name or "").strip()[:MAX_PROFILE_NAME_LEN]
+            if not clean_name:
+                continue
+            profiles[clean_name] = _normalize_profile(pcfg)
+    if not profiles:
+        profiles[DEFAULT_PROFILE_NAME] = _normalize_profile(src)
+
+    # 无缝衔接原有「模型与生成」提供商清单：把带 base_url 的 provider 自动同步为可选档案
+    if isinstance(src.get("providers"), list):
+        main_fallback = next(iter(profiles.values()))
+        for prov in src["providers"]:
+            if not isinstance(prov, dict):
+                continue
+            pname = str(prov.get("name") or prov.get("key") or "").strip()[:MAX_PROFILE_NAME_LEN]
+            purl = str(prov.get("base_url") or "").strip()
+            if not pname or not purl:
+                continue
+            if pname not in profiles:
+                merged = dict(main_fallback)
+                merged["base_url"] = purl
+                merged["api_key"] = str(prov.get("api_key") or "")
+                if str(prov.get("model") or "").strip():
+                    merged["model"] = str(prov.get("model") or "").strip()
+                profiles[pname] = _normalize_profile(merged)
+
+    main_name = str(src.get("main_profile") or "").strip()
+    if main_name not in profiles:
+        main_name = next(iter(profiles))
+
+    raw_entities = src.get("entities")
+    entities = {}
+    if isinstance(raw_entities, dict):
+        for eid, b in raw_entities.items():
+            clean_id = str(eid or "").strip()
+            if not clean_id:
+                continue
+            entities[clean_id] = _normalize_binding(b, main_name)
+
+    store = {
+        "version": 2,
+        "main_profile": main_name,
+        "profiles": profiles,
+        "entities": entities,
+    }
+    for extra in ("writer", "saved_models", "providers"):
+        if extra in src:
+            store[extra] = src[extra]
+    return store
+
+
+def load_store():
+    """读取并规范化 Schema v2 配置仓库（线程安全，兼容旧版扁平配置）。"""
+    with _STORE_LOCK:
+        return _normalize_store(_file_config())
+
+
+def save_store(store):
+    """规范化写入 Schema v2 配置仓库，同时在顶层镜像主档案字段以向下兼容。"""
+    with _STORE_LOCK:
+        norm = _normalize_store(store)
+        main_cfg = dict(norm["profiles"][norm["main_profile"]])
+        out = dict(main_cfg)
+        out["version"] = 2
+        out["main_profile"] = norm["main_profile"]
+        out["profiles"] = norm["profiles"]
+        out["entities"] = norm["entities"]
+        for extra in ("writer", "saved_models", "providers"):
+            if extra in norm:
+                out[extra] = norm[extra]
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        return norm
+
+
+def compute_usage(store):
+    """计算每个档案被谁占用：包含「主 LLM」以及独立绑定的实体。"""
+    norm = _normalize_store(store)
+    usage = {name: [] for name in norm["profiles"]}
+    main_name = norm["main_profile"]
+    if main_name in usage:
+        usage[main_name].append("主 LLM")
+    for eid, b in norm["entities"].items():
+        if not b.get("same_llm", True):
+            pname = b.get("profile")
+            if pname in usage:
+                usage[pname].append(entity_display_label(eid))
+    return usage
+
+
+def _validate_profile_name(name):
+    clean = str(name or "").strip()
+    if not clean:
+        raise ValueError("档案名称不能为空")
+    if len(clean) > MAX_PROFILE_NAME_LEN:
+        raise ValueError(f"档案名称不能超过 {MAX_PROFILE_NAME_LEN} 个字符")
+    return clean
+
+
+def create_profile(name, config, set_main=False):
+    """新建命名档案：重名直接抛 ConflictError (HTTP 409)。"""
+    clean = _validate_profile_name(name)
+    with _STORE_LOCK:
+        store = load_store()
+        if clean in store["profiles"]:
+            raise ConflictError(f"档案「{clean}」已存在，请更换名称或选择更新已有档案")
+        store["profiles"][clean] = _normalize_profile(config)
+        if set_main:
+            store["main_profile"] = clean
+        save_store(store)
+        return config_view()
+
+
+def update_profile(name, config):
+    """更新指定命名档案；不存在抛 KeyError (HTTP 404)。"""
+    clean = _validate_profile_name(name)
+    with _STORE_LOCK:
+        store = load_store()
+        if clean not in store["profiles"]:
+            raise KeyError(f"档案「{clean}」不存在")
+        old_key = store["profiles"][clean].get("api_key", "")
+        merged = dict(store["profiles"][clean])
+        if isinstance(config, dict):
+            merged.update(config)
+        store["profiles"][clean] = _normalize_profile(merged, existing_api_key=old_key)
+        save_store(store)
+        return config_view()
+
+
+def delete_profile(name):
+    """删除未使用的命名档案；仅剩 1 个抛 ValueError (400)，使用中抛 ConflictError (409)。"""
+    clean = _validate_profile_name(name)
+    with _STORE_LOCK:
+        store = load_store()
+        if clean not in store["profiles"]:
+            raise KeyError(f"档案「{clean}」不存在")
+        if len(store["profiles"]) <= 1:
+            raise ValueError("至少需要保留 1 个配置档案，无法删除")
+        usage = compute_usage(store).get(clean, [])
+        if usage:
+            raise ConflictError(f"档案「{clean}」正在被使用（{'、'.join(usage)}），无法删除")
+        del store["profiles"][clean]
+        save_store(store)
+        return config_view()
+
+
+def set_main_profile(name):
+    """切换主 LLM 指针；不存在抛 KeyError (HTTP 404)。"""
+    clean = _validate_profile_name(name)
+    with _STORE_LOCK:
+        store = load_store()
+        if clean not in store["profiles"]:
+            raise KeyError(f"档案「{clean}」不存在")
+        store["main_profile"] = clean
+        save_store(store)
+        return config_view()
+
+
+def set_entity_binding(entity_id, binding):
+    """保存指定实体的绑定与参数覆写；独立档案不存在抛 KeyError (404)。"""
+    eid = str(entity_id or "").strip()
+    if not eid:
+        raise ValueError("实体 ID 不能为空")
+    with _STORE_LOCK:
+        store = load_store()
+        norm_b = _normalize_binding(binding, store["main_profile"])
+        if not norm_b["same_llm"] and norm_b["profile"] not in store["profiles"]:
+            raise KeyError(f"指定档案「{norm_b['profile']}」不存在")
+        store["entities"][eid] = norm_b
+        save_store(store)
+        return config_view()
+
+
+def resolve_entity_config(store=None, entity_id=None, binding_override=None):
+    """确定性解析单个实体的最终有效 LLM 配置与归因元信息（支持三层继承）。
+
+    三层继承链：
+      全局主 LLM (main_profile)
+        ▲
+      角色通用默认 (character_default)
+        ▲
+      单角色独立覆写 (char:<world>:<name>)
+    """
+    st = _normalize_store(store) if store is not None else load_store()
+    profiles = st["profiles"]
+    main_name = st["main_profile"]
+    if main_name not in profiles:
+        main_name = next(iter(profiles))
+
+    is_char_entity = isinstance(entity_id, str) and entity_id.startswith("char:")
+
+    if binding_override is not None:
+        binding = _normalize_binding(binding_override, main_name)
+    elif entity_id and entity_id in st.get("entities", {}):
+        binding = _normalize_binding(st["entities"][entity_id], main_name)
+    else:
+        binding = {
+            "same_llm": True,
+            "profile": main_name,
+            "temperature": None,
+            "max_tokens": None,
+            "think": None,
+        }
+
+    same_llm = bool(binding.get("same_llm", True))
+    inherited_from = main_name
+
+    if same_llm and is_char_entity:
+        # 角色实体默认继承 character_default（若其再继承主 LLM，则自然贯通至 main_profile）
+        base_eff, base_meta = resolve_entity_config(st, entity_id="character_default")
+        effective = dict(base_eff)
+        target_profile = base_meta["profile"]
+        inherited_from = "character_default" if not base_meta["same_llm"] else main_name
+        base_think = base_meta.get("think", "auto")
+    else:
+        target_profile = main_name if same_llm else (binding.get("profile") or main_name)
+        if target_profile not in profiles:
+            target_profile = main_name
+            same_llm = True
+        effective = dict(profiles[target_profile])
+        base_think = "auto"
+
+    has_override = False
+    for key in ("temperature", "max_tokens"):
+        val = binding.get(key)
+        if val is not None and val != "":
+            effective[key] = val
+            has_override = True
+
+    think_mode = binding.get("think")
+    if think_mode == "on":
+        effective["enable_thinking"] = True
+        has_override = True
+    elif think_mode == "off":
+        effective["enable_thinking"] = False
+        has_override = True
+
+    for env_key in ("base_url", "api_key", "model"):
+        env_val = os.getenv("LLM_" + env_key.upper())
+        if env_val and same_llm and binding_override is None and target_profile == main_name:
+            effective[env_key] = env_val
+
+    meta = {
+        "entity_id": entity_id,
+        "entity_label": entity_display_label(entity_id),
+        "same_llm": same_llm,
+        "profile": target_profile,
+        "main_profile": main_name,
+        "inherited": same_llm,
+        "inherited_from": inherited_from if same_llm else None,
+        "model": effective.get("model", ""),
+        "base_url": effective.get("base_url", ""),
+        "temperature": effective.get("temperature"),
+        "max_tokens": effective.get("max_tokens"),
+        "enable_thinking": bool(effective.get("enable_thinking", False)),
+        "think": think_mode or base_think,
+        "has_param_override": has_override,
+    }
+    return effective, meta
+
+
 def setting(name):
     env = os.getenv("LLM_" + name.upper())
     if env:
         return env
-    val = _file_config().get(name)
-    # null 与「键缺失」同义：都回退出厂默认。
-    # 前端 save_config 对空输入框会给 parseFloat('')=NaN -> json 落盘为 null，
-    # 若不兜住，setting() 会把 None 当有效值传下去（如 float(None) 崩溃 /
-    # 采样参数变 None 被后端当缺省）。这跟「键不存在」必须等价。
+    raw = _file_config()
+    if name in _PROFILE_FIELDS:
+        st = _normalize_store(raw)
+        val = st["profiles"][st["main_profile"]].get(name)
+        if val is not None:
+            return val
+    val = raw.get(name)
     if val is None:
         return DEFAULTS[name]
     return val
 
 
-# 前端「恢复默认」要回填的采样参数键（纯出厂值）。
-# 单独成表而非内联：sampling_defaults 必须只含 DEFAULTS 出厂值，不能被 file 覆盖，
-# 否则「恢复默认」会把用户当前已改的值再写回去，失去意义。
-# 注：repeat_penalty / repeat_last_n 已不在此表——它们是 llama.cpp 特化的内部后备，
-# 仅在标准字段被网关 4xx 时由 _swap_to_repeat 启用，不暴露给用户（见 UI「重复度惩罚」）。
 _SAMPLING_DEFAULT_KEYS = ("temperature", "top_p", "top_k", "min_p",
                           "max_tokens", "frequency_penalty", "presence_penalty")
 
 
-def config_view():
-    """给 /api/config 用。本地单用户工具，直接返回真实配置（含密钥），便于前端回填。
-
-    额外下发 sampling_defaults：纯 llm.DEFAULTS 的出厂采样参数（不被 file 覆盖），
-    供前端「恢复默认」按钮一键回填，避免前端硬编码出厂值。
-    """
+def config_view(world_name=None, character_names=None):
+    """给 /api/config 用：顶层保留主档案扁平字段向下兼容，并附带 Schema v2 完整视图。"""
+    st = load_store()
+    main_cfg = dict(st["profiles"][st["main_profile"]])
     cfg = dict(DEFAULTS)
-    cfg.update(_file_config())
-    # providers 缺省时为空列表（刚部署）；用户增删后的列表已持久化则直接用
+    cfg.update(main_cfg)
+    for extra in ("writer", "saved_models", "providers"):
+        if extra in st:
+            cfg[extra] = st[extra]
     cfg.setdefault("providers", [])
     cfg["sampling_defaults"] = {k: DEFAULTS[k] for k in _SAMPLING_DEFAULT_KEYS}
+
+    usage = compute_usage(st)
+    char_specs = []
+    if world_name and character_names:
+        for cname in character_names:
+            cid = char_entity_id(world_name, cname)
+            char_specs.append({
+                "id": cid,
+                "name": cname,
+                "world": world_name,
+                "label": cname,
+                "desc": f"剧本「{world_name}」角色独立决策脑（默认继承「角色通用默认」）",
+                "recommended": {"temperature": 0.8, "max_tokens": 512, "think": "off"},
+            })
+
+    entity_ids = [s["id"] for s in ENTITY_SPECS] + [s["id"] for s in char_specs]
+    for eid in st["entities"]:
+        if eid not in entity_ids:
+            entity_ids.append(eid)
+    resolved = {}
+    for eid in entity_ids:
+        _, meta = resolve_entity_config(st, eid)
+        resolved[eid] = meta
+
+    cfg["version"] = 2
+    cfg["main_profile"] = st["main_profile"]
+    cfg["profiles"] = st["profiles"]
+    cfg["entities"] = st["entities"]
+    cfg["entity_specs"] = ENTITY_SPECS
+    cfg["character_specs"] = char_specs
+    cfg["resolved"] = resolved
+    cfg["usage"] = usage
+    cfg["locked"] = {k: bool(v) for k, v in usage.items()}
     return cfg
 
 
-# 用户可通过 UI 改动的字段；其余内部字段不暴露。
-# repeat_penalty / repeat_last_n 刻意不在其中：它们是 llama.cpp 特化的内部后备
-# （标准字段被 4xx 时降级启用），用户只需面对一个「重复度惩罚」（映射 frequency_penalty）。
-# writer：执笔写手（名称 + 自述，dict）。出厂正文与截断上限的真相源在
-# prompter.DEFAULT_WRITER / WRITER_LIMIT，此处只负责落盘；用户态写手是个人创作内容，
-# 永不进分发包（package.py 洗白剔除）。
 _WRITABLE = {"base_url", "api_key", "model", "max_tokens", "top_k",
              "temperature", "top_p", "min_p", "frequency_penalty", "presence_penalty",
              "enable_thinking", "saved_models", "providers", "writer"}
 
 
 def save_config(partial):
-    """把用户改动的字段合并写回 data/config.json，其余字段保留。不重启即生效。"""
-    cfg = _file_config()
-    old_base_url = str(cfg.get("base_url", "")).strip()
-    for k, v in (partial or {}).items():
-        if k not in _WRITABLE:
-            continue
-        if k == "enable_thinking":
-            v = bool(v)
-        elif k in ("max_tokens", "top_k"):
-            v = _num(v, k, int)
-        elif k in ("temperature", "top_p", "min_p", "frequency_penalty",
-                   "presence_penalty"):
-            v = _num(v, k, float)
-        elif k == "saved_models":
-            v = list(v) if isinstance(v, (list, tuple)) else []
-        elif k == "providers":
-            v = _clean_providers(v)
-        elif k == "writer":
-            # 执笔写手：只保留 name/content 两字段并按上限截断（与前端约定一致）。
-            # 上限的真相源在 prompter，此处延迟 import 以免 llm→prompter→llm 绕环。
-            from prompter import WRITER_LIMIT, WRITER_NAME_LIMIT
-            if isinstance(v, dict):
-                v = {
-                    "name": str(v.get("name") or "").strip()[:WRITER_NAME_LIMIT],
-                    "content": str(v.get("content") or "").strip()[:WRITER_LIMIT],
+    """兼容旧版扁平保存：更新当前 main_profile 对应档案及顶层扩展字段，不破坏已有实体绑定。"""
+    with _STORE_LOCK:
+        st = load_store()
+        main_name = st["main_profile"]
+        cur_profile = dict(st["profiles"][main_name])
+        old_base_url = str(cur_profile.get("base_url", "")).strip()
+        old_key = cur_profile.get("api_key", "")
+
+        for k, v in (partial or {}).items():
+            if k not in _WRITABLE:
+                continue
+            if k == "enable_thinking":
+                cur_profile[k] = bool(v)
+            elif k in ("max_tokens", "top_k"):
+                cur_profile[k] = _num(v, k, int)
+            elif k in ("temperature", "top_p", "min_p", "frequency_penalty",
+                       "presence_penalty"):
+                cur_profile[k] = _num(v, k, float)
+            elif k == "api_key":
+                cur_profile[k] = old_key if v == API_KEY_MASK else str(v or "")
+            elif k in ("base_url", "model"):
+                cur_profile[k] = str(v or "").strip()
+            elif k == "saved_models":
+                st[k] = list(v) if isinstance(v, (list, tuple)) else []
+            elif k == "providers":
+                old_prov_names = {
+                    str(p.get("name") or p.get("key") or "").strip()[:MAX_PROFILE_NAME_LEN]
+                    for p in (st.get("providers") or []) if isinstance(p, dict)
                 }
-        cfg[k] = v
-    # base_url 变了 → 旧 model 属于旧后端，在新后端上必然无效
-    # （实测：本地 GGUF 路径发给云网关 → 400 "model does not exist"）。
-    # 先作废旧 model，由下方从新后端 /v1/models 自动取；base_url 未变则保留。
-    new_base_url = str(cfg.get("base_url", "")).strip()
-    if new_base_url and new_base_url != old_base_url:
-        cfg.pop("model", None)
-    # 同一 base_url 上换了模型也要作废（实测 2026-11-10：8080 从 iq3_xxs 换成 iq2_xs，
-    # base_url 一个字没变，上面的作废不触发；而前端「测试连接」拉到的模型下拉预选的是
-    # 列表首项却没写回 model 字段，payload 不带 model → config 里永久留着后端已不提供
-    # 的旧 model。更要命的是下面的自动取模型只在 model 为空时触发，坏值永远修不掉，
-    # 用户只能反复保存、反复看到「已保存」而模型始终不变。）
-    # 校正时机收在「本次显式保存了生效连接」（partial 里带 base_url）；后端不可达就
-    # 原样保留，绝不因网络抖动改用户配置；只在不带 base_url 的纯采样保存里绝不动 model。
-    if ("base_url" in (partial or {})) and new_base_url and str(cfg.get("model", "")).strip():
-        try:
-            offered = list_models(new_base_url, cfg.get("api_key")) or []
-            if offered and str(cfg.get("model", "")).strip() not in offered:
-                cfg["model"] = offered[0]
-        except Exception:
-            pass
-    # 模型留空时尝试从后端自动取第一个，避免发出空 model 字段
-    if not str(cfg.get("model", "")).strip():
-        try:
-            models = list_models(cfg.get("base_url"), cfg.get("api_key"))
-            if models:
-                cfg["model"] = models[0]
-        except Exception:
-            pass
-    CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    return config_view()
+                cleaned_provs = _clean_providers(v)
+                st[k] = cleaned_provs
+                # 双向同步：更新/新增提供商连接字段到 profiles，并清理已删除且未占用的旧镜像档案
+                new_prov_names = set()
+                for prov in cleaned_provs:
+                    pname = str(prov.get("name") or prov.get("key") or "").strip()[:MAX_PROFILE_NAME_LEN]
+                    purl = str(prov.get("base_url") or "").strip()
+                    if not pname or not purl:
+                        continue
+                    new_prov_names.add(pname)
+                    base_p = dict(st["profiles"].get(pname) or cur_profile)
+                    base_p["base_url"] = purl
+                    base_p["api_key"] = str(prov.get("api_key") or "")
+                    if str(prov.get("model") or "").strip():
+                        base_p["model"] = str(prov.get("model") or "").strip()
+                    st["profiles"][pname] = _normalize_profile(base_p)
+                usage_now = compute_usage(st)
+                for removed in (old_prov_names - new_prov_names):
+                    if removed in st["profiles"] and removed != main_name and not usage_now.get(removed):
+                        if len(st["profiles"]) > 1:
+                            del st["profiles"][removed]
+            elif k == "writer":
+                from prompter import WRITER_LIMIT, WRITER_NAME_LIMIT
+                if isinstance(v, dict):
+                    st[k] = {
+                        "name": str(v.get("name") or "").strip()[:WRITER_NAME_LIMIT],
+                        "content": str(v.get("content") or "").strip()[:WRITER_LIMIT],
+                    }
+
+        new_base_url = str(cur_profile.get("base_url", "")).strip()
+        if new_base_url and new_base_url != old_base_url:
+            cur_profile["model"] = ""
+
+        if ("base_url" in (partial or {})) and new_base_url and str(cur_profile.get("model", "")).strip():
+            try:
+                offered = list_models(new_base_url, cur_profile.get("api_key")) or []
+                if offered and str(cur_profile.get("model", "")).strip() not in offered:
+                    cur_profile["model"] = offered[0]
+            except Exception:
+                pass
+        if not str(cur_profile.get("model", "")).strip():
+            try:
+                models = list_models(cur_profile.get("base_url"), cur_profile.get("api_key"))
+                if models:
+                    cur_profile["model"] = models[0]
+            except Exception:
+                pass
+
+        st["profiles"][main_name] = _normalize_profile(cur_profile, existing_api_key=old_key)
+        save_store(st)
+        return config_view()
 
 
 def list_models(base_url=None, api_key=None):
@@ -210,7 +706,7 @@ def list_models(base_url=None, api_key=None):
     headers = {}
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    resp = requests.get(url, headers=headers, timeout=15)
+    resp = _http_get(url, headers=headers, timeout=15)
     resp.raise_for_status()
     data = resp.json()
     return [m.get("id") for m in data.get("data", [])]
@@ -275,7 +771,8 @@ def _repeat_fallback_params(repeat_penalty, repeat_last_n):
 
 def _base_payload(messages, temperature, top_p, max_tokens, top_k, base_model,
                   repeat_penalty, repeat_last_n, min_p=None,
-                  frequency_penalty=None, presence_penalty=None):
+                  frequency_penalty=None, presence_penalty=None,
+                  enable_thinking=None):
     """流式/非流式共用的请求体（采样参数 + 重复惩罚 + 思考开关）。"""
     payload = {
         "model": base_model,
@@ -287,13 +784,10 @@ def _base_payload(messages, temperature, top_p, max_tokens, top_k, base_model,
     }
     payload.update(_penalty_params(repeat_penalty, repeat_last_n, min_p,
                                    frequency_penalty, presence_penalty))
-    # Qwen3 一类带思考的模型默认会把预算耗在 reasoning 上，content 全是空
-    if not setting("enable_thinking"):
+    think_on = setting("enable_thinking") if enable_thinking is None else bool(enable_thinking)
+    if not think_on:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
-        payload["enable_thinking"] = False  # 部分 OpenAI 兼容网关认顶层字段
-        # OpenAI/DeepSeek 系思考开关：不发则思考默认开启，reasoning 吃掉
-        # max_tokens 预算（实测 2557/2800）导致 content 截断。实测该拼写被
-        # DeepSeek 现行 API 接受且真正关闭思考（reasoning_tokens 归零）。
+        payload["enable_thinking"] = False
         payload["reasoning_effort"] = "none"
     return payload
 
@@ -479,25 +973,34 @@ def _note_usage(chunk, stats):
             stats["finish_reason"] = fr
 
 
-def _stream_once(messages, temperature, top_p, max_tokens, top_k, timeout, base_url, api_key, model,
-                 repeat_penalty=None, repeat_last_n=None, min_p=None, stats=None):
-    """单次后端请求（流式）。产出前失败抛异常。
+def _attach_entity_attribution(exc, meta):
+    """为实体级异常附加 [实体名 / 档案名] 归因，保持原异常类型不丢失。"""
+    if not meta or not meta.get("entity_id"):
+        return exc
+    prefix = f"[{meta.get('entity_label') or meta['entity_id']} / {meta.get('profile') or ''}] "
+    msg = str(exc)
+    if msg.startswith(prefix):
+        return exc
+    try:
+        exc.args = (prefix + msg,) + exc.args[1:]
+        return exc
+    except Exception:
+        return RuntimeError(prefix + msg)
 
-    `stats` 是调用方给的普通字典（可省）：本函数把 finish_reason、prompt/completion
-    tokens 与思考块拦截计数写进去。用出参而不是改产出契约，是为了不动 app.py 与测试桩
-    已经依赖的「逐块吐文本」形状。它的用处是让「模型自己收笔」与「被 max_tokens 切在
-    思考里」在日志里可分——此前只能靠字数猜。
-    """
+
+def _stream_once(messages, temperature, top_p, max_tokens, top_k, timeout, base_url, api_key, model,
+                 repeat_penalty=None, repeat_last_n=None, min_p=None, stats=None,
+                 frequency_penalty=None, presence_penalty=None, enable_thinking=None):
+    """单次后端请求（流式）。产出前失败抛异常。"""
     url = base_url.rstrip("/") + "/chat/completions"
     if repeat_penalty is None:
         repeat_penalty = setting("repeat_penalty")
     if repeat_last_n is None:
         repeat_last_n = setting("repeat_last_n")
     payload = _base_payload(messages, temperature, top_p, max_tokens, top_k, model,
-                            repeat_penalty, repeat_last_n, min_p)
+                            repeat_penalty, repeat_last_n, min_p,
+                            frequency_penalty, presence_penalty, enable_thinking)
     payload["stream"] = True
-    # 只有调用方要 stats 才发：多一个字段就多一次被严格网关拒的可能（不认时按
-    # _VENDOR_FIELDS 剥掉重试，代价只是一条日志），默认请求体逐字节不变。
     if stats is not None:
         payload["stream_options"] = {"include_usage": True}
     headers = {"Content-Type": "application/json"}
@@ -505,21 +1008,9 @@ def _stream_once(messages, temperature, top_p, max_tokens, top_k, timeout, base_
         headers["Authorization"] = f"Bearer {api_key}"
 
     def _post(p):
-        return requests.post(url, json=p, headers=headers, stream=True, timeout=timeout)
+        return _http_post(url, json=p, headers=headers, stream=True, timeout=timeout)
 
     resp = _post(payload)
-    # ★ 参数协商（v0.22.x，泛用性）：五级降级，逐级探测后端能力。
-    #   1) 默认已发标准字段 frequency/presence（见 _base_payload）。
-    #   2) 若 4xx（后端不认标准字段，罕见）→ 换 llama.cpp 的 repeat_penalty 重试。
-    #   3) 若仍 4xx → 剥离全部惩罚字段，退回该后端缺省行为。
-    #   4) 若仍 4xx → 剥离 top_k / chat_template_kwargs / enable_thinking 等厂商
-    #      扩展再试（严格校验的云网关如 DeepSeek 对未知参数一律 400；
-    #      本地 llama.cpp 全认，正常不会走到这一级）。
-    #   5) 若仍 4xx → 最后剥离 reasoning_effort（OpenAI/DeepSeek 系思考开关；
-    #      刻意放最后一级：DeepSeek 认它，剥早了思考会默认开启吃掉预算）。
-    #   注：「静默吞未知字段」的后端对标准字段是认的（frequency 实测生效），
-    #   故不会走到 1-3 级降级；此链路整体只兜底严格校验参数的网关。
-    #   getattr 兜底：测试桩/非常规响应对象可能没有 status_code，此时不重试。
     if getattr(resp, "status_code", 200) in (400, 404, 422):
         if any(k in payload for k in _STD_FIELDS):
             resp.close()
@@ -546,7 +1037,6 @@ def _stream_once(messages, temperature, top_p, max_tokens, top_k, timeout, base_
             resp = _post(payload)
     with resp:
         _raise_with_body(resp)
-        # 上游不返回 charset 时 requests 会按 latin-1 解码，中文直接变乱码
         if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
             resp.encoding = "utf-8"
         gate = _ThinkGate()
@@ -560,7 +1050,6 @@ def _stream_once(messages, temperature, top_p, max_tokens, top_k, timeout, base_
                 chunk = json.loads(data)
             except json.JSONDecodeError:
                 continue
-            # usage 那一帧 choices 为空，故采计必须在按 choices 取正文之前跑一遍。
             _note_usage(chunk, stats)
             choices = chunk.get("choices") or []
             if not choices:
@@ -582,26 +1071,49 @@ def _stream_once(messages, temperature, top_p, max_tokens, top_k, timeout, base_
 
 def stream(messages, temperature=None, top_p=None, max_tokens=None, top_k=None, timeout=180,
            base_url=None, api_key=None, model=None,
-           repeat_penalty=None, repeat_last_n=None, min_p=None, stats=None):
-    """逐块产出文本。上游返回 SSE，这里只取 delta.content。
+           repeat_penalty=None, repeat_last_n=None, min_p=None, stats=None,
+           frequency_penalty=None, presence_penalty=None, enable_thinking=None,
+           entity_id=None, meta_out=None):
+    """逐块产出文本；指定 entity_id 时每次调用独立 resolve_entity_config 实现路由隔离。"""
+    meta = None
+    if entity_id:
+        eff, meta = resolve_entity_config(entity_id=entity_id)
+        if isinstance(meta_out, dict):
+            meta_out.update(meta)
+        bu = base_url or eff.get("base_url") or DEFAULTS["base_url"]
+        key = api_key if api_key is not None else eff.get("api_key", "")
+        mdl = model or eff.get("model") or DEFAULTS["model"]
+        temp = eff.get("temperature") if temperature is None else temperature
+        tp = eff.get("top_p") if top_p is None else top_p
+        mt = eff.get("max_tokens") if max_tokens is None else max_tokens
+        tk = eff.get("top_k") if top_k is None else top_k
+        mp = eff.get("min_p") if min_p is None else min_p
+        fp = eff.get("frequency_penalty") if frequency_penalty is None else frequency_penalty
+        pp = eff.get("presence_penalty") if presence_penalty is None else presence_penalty
+        et = eff.get("enable_thinking") if enable_thinking is None else enable_thinking
+    else:
+        bu = base_url or setting("base_url") or DEFAULTS["base_url"]
+        key = api_key if api_key is not None else setting("api_key")
+        mdl = model or setting("model")
+        temp, tp, mt, tk, mp, fp, pp, et = (
+            temperature, top_p, max_tokens, top_k, min_p,
+            frequency_penalty, presence_penalty, enable_thinking,
+        )
 
-    单后端直连：只使用主配置（显式传参时覆盖），失败直接抛出异常，不做降级回落。
-
-    产出的是**已过思考闸**的文本：模型吐进 content 的思考块不会到前端，也不会落进
-    chat.jsonl 当下一轮历史。`stats` 见 _stream_once。
-    """
-    bu = base_url or setting("base_url") or DEFAULTS["base_url"]
-    key = api_key if api_key is not None else setting("api_key")
-    mdl = model or setting("model")
-    for text in _stream_once(messages, temperature, top_p, max_tokens, top_k, timeout,
-                             bu, key, mdl, repeat_penalty, repeat_last_n, min_p, stats):
-        yield text
+    try:
+        with local_endpoint_lock(bu):
+            for text in _stream_once(messages, temp, tp, mt, tk, timeout,
+                                     bu, key, mdl, repeat_penalty, repeat_last_n, mp, stats,
+                                     fp, pp, et):
+                yield text
+    except Exception as exc:
+        raise _attach_entity_attribution(exc, meta) from None
 
 
 def _complete_once(messages, temperature, top_p, max_tokens, top_k, timeout, base_url, api_key, model,
                    repeat_penalty=None, repeat_last_n=None, min_p=None, stats=None,
-                   frequency_penalty=None, presence_penalty=None):
-    """单次后端请求（非流式）。失败抛异常。`stats` 见 _stream_once。"""
+                   frequency_penalty=None, presence_penalty=None, enable_thinking=None):
+    """单次后端请求（非流式）。失败抛异常。"""
     url = base_url.rstrip("/") + "/chat/completions"
     if repeat_penalty is None:
         repeat_penalty = setting("repeat_penalty")
@@ -609,38 +1121,34 @@ def _complete_once(messages, temperature, top_p, max_tokens, top_k, timeout, bas
         repeat_last_n = setting("repeat_last_n")
     payload = _base_payload(messages, temperature, top_p, max_tokens, top_k, model,
                             repeat_penalty, repeat_last_n, min_p,
-                            frequency_penalty, presence_penalty)
+                            frequency_penalty, presence_penalty, enable_thinking)
     payload["stream"] = False
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
-    # 与流式同：网关不认重复惩罚扩展字段时去掉重试一次，不让整次判定失败；
-    # 仍 4xx 再剥厂商扩展（top_k / 思考开关）。
+    resp = _http_post(url, json=payload, headers=headers, timeout=timeout)
     if (getattr(resp, "status_code", 200) in (400, 404, 422)
             and any(k in payload for k in _EXT_FIELDS)):
         resp.close()
         payload = _strip_penalty(dict(payload))
         payload["stream"] = False
-        resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        resp = _http_post(url, json=payload, headers=headers, timeout=timeout)
     if (getattr(resp, "status_code", 200) in (400, 404, 422)
             and any(k in payload for k in _VENDOR_FIELDS)):
         resp.close()
         payload = {k: v for k, v in payload.items() if k not in _VENDOR_FIELDS}
         payload["stream"] = False
-        resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        resp = _http_post(url, json=payload, headers=headers, timeout=timeout)
     if (getattr(resp, "status_code", 200) in (400, 404, 422)
             and any(k in payload for k in _REASONING_FIELDS)):
         resp.close()
         payload = {k: v for k, v in payload.items() if k not in _REASONING_FIELDS}
         payload["stream"] = False
-        resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+        resp = _http_post(url, json=payload, headers=headers, timeout=timeout)
     _raise_with_body(resp)
     if not resp.encoding or resp.encoding.lower() == "iso-8859-1":
         resp.encoding = "utf-8"
-    # 非流式同样过思考闸：reflect / 场景推演 / 总结都走这条路，思考文本混进 JSON 正文
-    # 会让下游解析直接崩。这里一次性剥完，不保留 streaming 那套扣字逻辑。
     text, stripped = strip_think(resp.json()["choices"][0]["message"].get("content", ""))
     if stats is not None:
         stats["think_stripped"] = stripped
@@ -650,14 +1158,38 @@ def _complete_once(messages, temperature, top_p, max_tokens, top_k, timeout, bas
 def complete(messages, temperature=None, top_p=None, max_tokens=None, top_k=None, timeout=60,
              base_url=None, api_key=None, model=None,
              repeat_penalty=None, repeat_last_n=None, min_p=None, stats=None,
-             frequency_penalty=None, presence_penalty=None):
-    """一次性返回完整文本（非流式）。用于场景切换等只需结果、不需逐字流的轻量判定。
+             frequency_penalty=None, presence_penalty=None, enable_thinking=None,
+             entity_id=None, meta_out=None):
+    """一次性返回完整文本（非流式）；支持 entity_id 独立路由隔离与单槽位本地锁。"""
+    meta = None
+    if entity_id:
+        eff, meta = resolve_entity_config(entity_id=entity_id)
+        if isinstance(meta_out, dict):
+            meta_out.update(meta)
+        bu = base_url or eff.get("base_url") or DEFAULTS["base_url"]
+        key = api_key if api_key is not None else eff.get("api_key", "")
+        mdl = model or eff.get("model") or DEFAULTS["model"]
+        temp = eff.get("temperature") if temperature is None else temperature
+        tp = eff.get("top_p") if top_p is None else top_p
+        mt = eff.get("max_tokens") if max_tokens is None else max_tokens
+        tk = eff.get("top_k") if top_k is None else top_k
+        mp = eff.get("min_p") if min_p is None else min_p
+        fp = eff.get("frequency_penalty") if frequency_penalty is None else frequency_penalty
+        pp = eff.get("presence_penalty") if presence_penalty is None else presence_penalty
+        et = eff.get("enable_thinking") if enable_thinking is None else enable_thinking
+    else:
+        bu = base_url or setting("base_url") or DEFAULTS["base_url"]
+        key = api_key if api_key is not None else setting("api_key")
+        mdl = model or setting("model")
+        temp, tp, mt, tk, mp, fp, pp, et = (
+            temperature, top_p, max_tokens, top_k, min_p,
+            frequency_penalty, presence_penalty, enable_thinking,
+        )
 
-    单后端直连：只使用主配置（显式传参时覆盖），失败直接抛出异常，不做降级回落。
-    """
-    bu = base_url or setting("base_url") or DEFAULTS["base_url"]
-    key = api_key if api_key is not None else setting("api_key")
-    mdl = model or setting("model")
-    return _complete_once(messages, temperature, top_p, max_tokens, top_k, timeout,
-                          bu, key, mdl, repeat_penalty, repeat_last_n, min_p, stats,
-                          frequency_penalty, presence_penalty)
+    try:
+        with local_endpoint_lock(bu):
+            return _complete_once(messages, temp, tp, mt, tk, timeout,
+                                  bu, key, mdl, repeat_penalty, repeat_last_n, mp, stats,
+                                  fp, pp, et)
+    except Exception as exc:
+        raise _attach_entity_attribution(exc, meta) from None

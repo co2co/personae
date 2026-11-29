@@ -812,6 +812,30 @@
       </div>
     </details>
 
+    <!-- LLM 实体管理：三层继承（全局主 LLM -> 角色通用默认 -> 单剧本角色覆写） -->
+    <details class="acc">
+      <summary class="acc-head">
+        <span>LLM 实体管理</span>
+        <span class="acc-badge badge-llm">ENTITIES</span>
+        <span class="acc-chev">▾</span>
+      </summary>
+      <div class="acc-body">
+        <p class="sub" style="margin:0 0 10px;line-height:1.6;">
+          为不同职能节点独立分配调用的 LLM（直接复用上方「模型与生成」中保存的提供商），或单独覆写温度、最大长度与思考开关；参数留空即继承默认。
+        </p>
+        <div id="cfg-entities" style="display:flex;flex-direction:column;gap:10px;"></div>
+
+        <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--line);">
+          <div class="row" style="align-items:center;gap:10px;margin:0 0 8px;flex-wrap:wrap;">
+            <strong style="font-size:13.5px;color:var(--ink);">按剧本分配角色 LLM</strong>
+            <select id="cfg-ent-world" class="field" style="max-width:220px;" title="切换查看并配置不同剧本中的角色决策脑"></select>
+            <span class="sub" style="margin:0;font-size:12px;">角色默认继承上方「角色通用默认」，换新剧本无需逐个重配</span>
+          </div>
+          <div id="cfg-char-entities" style="display:flex;flex-direction:column;gap:8px;"></div>
+        </div>
+      </div>
+    </details>
+
     <!-- 采样参数：与具体模型解耦，全局统一设置，本地/在线模型均生效 -->
     <details class="acc">
       <summary class="acc-head">
@@ -1104,14 +1128,6 @@
           <div class="chips" id="present"></div>
           <div class="scene-line" id="scene-line"></div>
         </div>
-      </div>
-      <div class="panel">
-        <div class="panel-head" role="button" tabindex="0" aria-expanded="true"><h3>现状</h3><span class="panel-toggle">▾</span></div>
-        <div class="panel-body panel-body-scroll"><div id="states"></div></div>
-      </div>
-      <div class="panel">
-        <div class="panel-head" role="button" tabindex="0" aria-expanded="true"><h3>人物位置</h3><span class="panel-toggle">▾</span></div>
-        <div class="panel-body panel-body-scroll"><div id="locations"></div></div>
       </div>
       <div class="panel">
         <div class="panel-head" role="button" tabindex="0" aria-expanded="true"><h3>秘密</h3><span class="panel-toggle">▾</span></div>
@@ -1737,37 +1753,17 @@ function renderSnapshot(snap) {
   document.getElementById('present').innerHTML = roster
     || '<span class="npcs-empty">（等待首轮推演）</span>';
   const sc = snap.scene || {};
-  let line = '场景：' + (sc.place || '');
-  if (sc.time) line += '（' + sc.time + '）';
-  if (sc.weather) line += ' ｜ ' + sc.weather;
-  document.getElementById('scene-line').textContent = line;
-
-  // 现状（可刷新层 states）：一键一当前值，后写覆盖前写。
-  // 面板名用「现状」而非「世界状态」：后者是整个左栏的栏目名，同名会让人
-  // 以为这是总览，点进去才发现只是物件状态表。
-  document.getElementById('states').innerHTML = Object.entries(snap.states || {})
-    .map(([k, v]) => `<div class="rel-row">${k}：${(v && v.value) || '（未知）'}</div>`)
-    .join('') || '<div class="rel-row">（尚未确立任何状态）</div>';
-
-  // 人物位置（谁在哪里）：与「现状」分离的独立唯一真相源，分队/离场时
-  // 逐人展示实际位置，避免同一角色在物件状态里被写成两处。
-  // 兜底展示：在场但从未有过位置记录的角色，显式标「（位置未记录）」而非 silent 缺席
-  // ——locations 初始为空、由导演官逐轮增量补写，开局原地未动的角色会缺席；簿记真相源
-  // （snap.locations）不变，此处只把缺口透明化，避免用户误判成栏目漏渲染/硬编码。
-  const locRows = Object.entries(snap.locations || {})
-    .map(([k, v]) => `<div class="rel-row">${k}：${(v && v.place) || '（未知）'}</div>`);
-  const locKnown = new Set(Object.keys(snap.locations || {}));
-  for (const n of (snap.present || [])) {
-    if (!locKnown.has(n)) locRows.push(`<div class="rel-row loc-missing">${n}：<i>（位置未记录）</i></div>`);
+  let line = sc.place ? ('场景：' + sc.place) : '';
+  if (sc.time) line += (line ? '（' + sc.time + '）' : sc.time);
+  const sceneEl = document.getElementById('scene-line');
+  if (sceneEl) {
+    sceneEl.textContent = line;
+    sceneEl.style.display = line ? '' : 'none';
   }
-  document.getElementById('locations').innerHTML = locRows.join('') || '<div class="rel-row">（尚未记录任何位置）</div>';
 
-  // 刻意不渲染：relations / actions / goals。
-  // 这三者都是「引擎算出来的中间结果」而非「世界本身」——关系定性、每回合行为
-  // 摘要、角色短期目标，全都是叙事正文的原料。摆出来会把玩家注意力从正文
-  // 转移到账本上，变成「照着面板核对」而不是「读故事」。左栏只回答一个问题：
-  // 现在这个世界是什么样（谁在场、什么东西处于什么状态、有哪些不可逆的事实、
-  // 几条暗线进展到哪一步）。其余都让正文自己说。
+  // 刻意不渲染：states / locations 独立面板、relations / actions / goals。
+  // 人物位置已直接按地点分组展示在上方「角色名册」中；物件现状已从引擎瘦身移除。
+  // 左栏只保留核心戏剧信息：角色名册（含分场）+ 秘密簿记。
 
   // 秘密：只有「谁藏着什么、露到哪一步」是玩家视图（后端 player_view 已剥掉
   // content/bottom_line/pressure/keys）。导演全知就没戏，所以不显示内容。
@@ -1974,10 +1970,184 @@ function renderProviders() {
 const sysModal = document.getElementById('sys-modal');
 const cfgMsg = document.getElementById('cfg-msg');
 
+// ---- LLM 实体管理（三层继承：全局主 LLM -> 角色通用默认 -> 单剧本角色覆写） ----
+let cfgEntityView = null;
+let cfgEntWorld = '';
+
+function renderEntityCardHtml(sp, view, isChar) {
+  const profiles = view.profiles || {};
+  const pNames = Object.keys(profiles);
+  const mainName = view.main_profile || pNames[0] || '';
+  const entities = view.entities || {};
+  const resolved = view.resolved || {};
+  const b = entities[sp.id] || { same_llm: true, profile: mainName, temperature: null, max_tokens: null, think: null };
+  const r = resolved[sp.id] || {};
+  const rec = sp.recommended || {};
+  const effProfName = r.profile || (b.same_llm ? mainName : (profiles[b.profile] ? b.profile : mainName));
+  const effProf = profiles[effProfName] || {};
+  const inheritLabel = isChar ? '继承角色默认' : '继承主 LLM';
+  const modeTag = b.same_llm
+    ? (isChar ? ('继承角色默认 → ' + effProfName) : ('继承主 LLM：' + mainName))
+    : ('独立指定：' + effProfName);
+  const opts = pNames.map(n =>
+    `<option value="${escAttr(n)}"${n === (b.profile || effProfName) ? ' selected' : ''}>${escHtml(n)}</option>`
+  ).join('');
+  const thinkVal = b.think || 'auto';
+  const recTemp = rec.temperature != null ? rec.temperature : (effProf.temperature ?? 0.8);
+  const recMax = rec.max_tokens != null ? rec.max_tokens : (effProf.max_tokens ?? 512);
+  const recThink = rec.think || 'auto';
+  const recThinkText = recThink === 'off' ? '关闭' : (recThink === 'on' ? '开启' : '跟随');
+  return `
+  <div class="ent-item" data-eid="${escAttr(sp.id)}" style="background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:10px;">
+    <div class="row" style="align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap;">
+      <strong style="font-size:13.5px;color:var(--ink);">${escHtml(sp.label)}</strong>
+      <code style="font-size:11.5px;color:var(--muted);">${escHtml(sp.id)}</code>
+      <span style="font-size:11.5px;padding:2px 7px;border-radius:10px;background:var(--surface);border:1px solid var(--line);color:var(--ink-2);">${escHtml(modeTag)}</span>
+      <span style="font-size:11.5px;color:var(--accent);margin-left:auto;">${escHtml(r.model || effProf.model || '未指定模型')}</span>
+    </div>
+    <div class="sub" style="margin:0 0 8px;font-size:12px;">${escHtml(sp.desc || '')}（系统推荐默认：温度 ${recTemp} · MaxTokens ${recMax} · 思考 ${recThinkText}）</div>
+    <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap;">
+      <label style="margin:0;display:flex;align-items:center;gap:5px;font-size:12.5px;color:var(--ink-2);">
+        <input type="checkbox" class="ent-same"${b.same_llm ? ' checked' : ''}> ${inheritLabel}
+      </label>
+      <select class="field ent-prof" style="max-width:170px;"${b.same_llm ? ' disabled' : ''}>${opts}</select>
+      <input type="number" step="0.05" min="0" max="2" class="field ent-temp" style="max-width:150px;"
+             value="${b.temperature != null ? escAttr(b.temperature) : ''}"
+             placeholder="温度(推荐 ${recTemp})">
+      <input type="number" step="64" min="1" max="131072" class="field ent-maxtok" style="max-width:165px;"
+             value="${b.max_tokens != null ? escAttr(b.max_tokens) : ''}"
+             placeholder="Tokens(推荐 ${recMax})">
+      <select class="field ent-think" style="max-width:115px;" title="思考开关">
+        <option value="auto"${thinkVal === 'auto' ? ' selected' : ''}>思考:跟随</option>
+        <option value="off"${thinkVal === 'off' ? ' selected' : ''}>思考:关闭</option>
+        <option value="on"${thinkVal === 'on' ? ' selected' : ''}>思考:开启</option>
+      </select>
+      <button type="button" class="btn btn-sm ent-rec" data-rt="${escAttr(recTemp)}" data-rm="${escAttr(recMax)}" data-rk="${escAttr(recThink)}">填默认值</button>
+      <button type="button" class="btn btn-sm ent-test">测连</button>
+      <button type="button" class="btn btn-sm btn-primary ent-save">保存</button>
+    </div>
+    <div class="sub ent-msg" style="margin:6px 0 0;min-height:16px;font-size:12px;"></div>
+  </div>`;
+}
+
+function renderEntityManager(view) {
+  cfgEntityView = view;
+  const box = document.getElementById('cfg-entities');
+  if (box && view) {
+    box.innerHTML = (view.entity_specs || []).map(sp => renderEntityCardHtml(sp, view, false)).join('');
+  }
+  const cbox = document.getElementById('cfg-char-entities');
+  if (cbox && view) {
+    const cspecs = view.character_specs || [];
+    cbox.innerHTML = cspecs.length
+      ? cspecs.map(sp => renderEntityCardHtml(sp, view, true)).join('')
+      : '<div class="sub" style="margin:4px 0;">（当前剧本暂无角色）</div>';
+  }
+}
+
+async function loadEntityWorldPicker(preferredWorld) {
+  const sel = document.getElementById('cfg-ent-world');
+  if (!sel) return;
+  let worlds = [];
+  try { worlds = (await fetch('/api/worlds').then(r => r.json())) || []; } catch (e) { worlds = []; }
+  if (!worlds.length) {
+    sel.innerHTML = '<option value="">（暂无剧本）</option>';
+    cfgEntWorld = '';
+    return;
+  }
+  const target = (preferredWorld && worlds.includes(preferredWorld))
+    ? preferredWorld
+    : (cfgEntWorld && worlds.includes(cfgEntWorld) ? cfgEntWorld : worlds[0]);
+  cfgEntWorld = target;
+  sel.innerHTML = worlds.map(w => `<option value="${escAttr(w)}">${escHtml(w)}</option>`).join('');
+  sel.value = target;
+  const view = await fetch('/api/config?world=' + encodeURIComponent(target)).then(r => r.json());
+  renderEntityManager(view);
+}
+
+(function bindEntityManager() {
+  const wSel = document.getElementById('cfg-ent-world');
+  if (wSel) {
+    wSel.onchange = async () => {
+      cfgEntWorld = wSel.value;
+      const view = await fetch('/api/config?world=' + encodeURIComponent(cfgEntWorld)).then(r => r.json());
+      renderEntityManager(view);
+    };
+  }
+  ['cfg-entities', 'cfg-char-entities'].forEach(boxId => {
+    const box = document.getElementById(boxId);
+    if (!box) return;
+    box.addEventListener('change', e => {
+      if (e.target.classList.contains('ent-same')) {
+        const card = e.target.closest('.ent-item');
+        const sel = card && card.querySelector('.ent-prof');
+        if (sel) sel.disabled = e.target.checked;
+      }
+    });
+    box.addEventListener('click', async e => {
+      const card = e.target.closest('.ent-item');
+      if (!card) return;
+      const eid = card.dataset.eid;
+      const msgEl = card.querySelector('.ent-msg');
+      if (e.target.classList.contains('ent-rec')) {
+        card.querySelector('.ent-temp').value = e.target.dataset.rt || '';
+        card.querySelector('.ent-maxtok').value = e.target.dataset.rm || '';
+        card.querySelector('.ent-think').value = e.target.dataset.rk || 'auto';
+        msgEl.style.color = 'var(--muted)';
+        msgEl.textContent = '已填入系统推荐默认参数，点「保存」生效';
+        return;
+      }
+      const tempRaw = card.querySelector('.ent-temp').value.trim();
+      const maxRaw = card.querySelector('.ent-maxtok').value.trim();
+      const thinkRaw = card.querySelector('.ent-think').value;
+      const draft = {
+        same_llm: card.querySelector('.ent-same').checked,
+        profile: card.querySelector('.ent-prof').value,
+        temperature: tempRaw === '' ? null : parseFloat(tempRaw),
+        max_tokens: maxRaw === '' ? null : parseInt(maxRaw, 10),
+        think: thinkRaw === 'auto' ? null : thinkRaw,
+      };
+      if (e.target.classList.contains('ent-test')) {
+        msgEl.style.color = 'var(--muted)';
+        msgEl.textContent = '正在按当前草稿测试连接…';
+        const r = await fetch('/api/config/test', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ entity: eid, override: draft }),
+        }).then(res => res.json());
+        msgEl.style.color = r.ok ? 'var(--pos)' : 'var(--danger)';
+        msgEl.textContent = r.ok ? (r.message || '连接成功') : ('测连失败：' + (r.error || ''));
+      } else if (e.target.classList.contains('ent-save')) {
+        const resp = await fetch('/api/config/entities/' + encodeURIComponent(eid), {
+          method: 'PUT', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(draft),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          msgEl.style.color = 'var(--danger)';
+          msgEl.textContent = '保存失败：' + (data.error || '');
+          return;
+        }
+        const refreshed = cfgEntWorld
+          ? await fetch('/api/config?world=' + encodeURIComponent(cfgEntWorld)).then(r => r.json())
+          : data;
+        renderEntityManager(refreshed);
+        const savedCard = document.querySelector(`.ent-item[data-eid="${CSS.escape(eid)}"] .ent-msg`);
+        if (savedCard) {
+          savedCard.style.color = 'var(--pos)';
+          savedCard.textContent = '已保存（即时生效）';
+        }
+      }
+    });
+  });
+})();
+
 // 系统设置打开时载入已保存的提供商清单（可增删，持久化到 config.providers）
 
 document.getElementById('open-system').onclick = async () => {
-  const c = await fetch('/api/config').then(r => r.json());
+  const curW = (typeof CUR_WORLD !== 'undefined' && CUR_WORLD) ? CUR_WORLD : (typeof DRAFT_WORLD !== 'undefined' ? DRAFT_WORLD : '');
+  const c = await fetch(curW ? ('/api/config?world=' + encodeURIComponent(curW)) : '/api/config').then(r => r.json());
+  renderEntityManager(c);
+  loadEntityWorldPicker(curW);
   // 已保存的提供商，每项自带连接参数，可在卡片内独立展开编辑
   cfgProviders = Array.isArray(c.providers) ? c.providers.map(p => ({...p})) : [];
   cfgOpen = {};
@@ -2760,7 +2930,6 @@ function makeEntryNode(e, i, expanded) {
 }
 function renderWorldEntries(entries) {
   const authorBox = document.getElementById('w-entries-author');
-  engBox.innerHTML = '';
   authorBox.innerHTML = '';
   const list = entries || [];
   // 恒定置顶：常量条目每轮必注入，且在 world.scan 的输出里先于关键词条目，

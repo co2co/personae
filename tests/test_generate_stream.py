@@ -50,6 +50,7 @@ def _neutral(monkeypatch):
     monkeypatch.setattr(store, "load_card",
                         lambda name: _CARDS.setdefault(name, make_card(name)))
     monkeypatch.setattr(director, "reflect", lambda *a, **k: {})
+    monkeypatch.setattr(llm, "complete", lambda *a, **k: '{"action":"observe","gesture":"静观其变","line":"","move_to":"","target":""}')
 
 
 @pytest.fixture

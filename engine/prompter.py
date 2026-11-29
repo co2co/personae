@@ -406,6 +406,92 @@ def writer_view():
 
 
 
+def build_multi_brain_narrator(
+    snap,
+    round_results,
+    world_hits,
+    directive="",
+    history=None,
+    after_hits=None,
+    demo_hits=None,
+    retry_hint=None,
+):
+    """忠实写手散文渲染通道：把各角色独立 LLM 推演出的真实行动与原话写成小说体散文。"""
+    blocks = [writer_block()]
+
+    if world_hits:
+        blocks.append("[世界设定]\n" + "\n".join("- " + h["content"] for h in world_hits))
+
+    addr_lines = []
+    for k, v in (snap.get("address") or {}).items():
+        if v and str(v).strip():
+            addr_lines.append(k + " 叫对方：" + str(v).strip())
+    if addr_lines:
+        blocks.append("[称呼速查（不可违背）]\n" + "\n".join("- " + l for l in addr_lines))
+
+    sc = snap.get("scene") or {}
+    scene_time = sc.get("time") or "时间未变"
+    weather = ("｜天气：" + sc["weather"]) if sc.get("weather") else ""
+    blocks.append(
+        "[忠实叙事纪律（不可违背）]\n"
+        "你是本剧的执笔写手。本回合所有角色已经各自独立完成真实决策与台词，你的唯一职责是"
+        "**忠实地把这一局真实发生的事情用高质感小说体散文写出来**：\n"
+        "① 必须忠实保留下方已成立的分场行动、具体神态与台词原意，不得篡改角色的立场或决定，不得编造未发生的情节；\n"
+        "② 分处不同地点的角色听不见彼此说话，用自然分段区分不同场景，绝不把异地角色写成同场对话；\n"
+        "③ 用第三人称小说散文描写（对话用引号或「」融在叙述里），不要写成「角色名：」的剧本分行体；\n"
+        "④ 禁止前言、警告、规则复述、工作笔记或自我总结，直接开始写正文；\n"
+        "⑤ 环境推手（导演）不登场、不说话；法律底线不可破（严禁涉及未成年人性化内容）。"
+    )
+    if demo_hits:
+        demo_text = "\n\n".join(e["content"] for e in demo_hits)
+        blocks.append("[写法示范]\n照着以下风格与节奏落笔（不要复述示范内容）：\n" + demo_text)
+
+    messages = [{"role": "system", "content": "\n\n".join(blocks)}]
+    compressed = compress_history(history)
+    if compressed and compressed[0].get("role") == "system":
+        messages[0]["content"] += "\n\n" + compressed[0]["content"]
+        compressed = compressed[1:]
+    messages.extend(compressed)
+
+    by_place = {}
+    for rec in round_results or []:
+        place = rec.get("place") or sc.get("place") or "主场景"
+        by_place.setdefault(place, []).append(rec)
+
+    fact_lines = [f"【本轮时空】第 {sc.get('round', 0)} 回合 ｜ 基准地点：{sc.get('place', '')}（{scene_time}）{weather}"]
+    if directive and directive.strip():
+        fact_lines.append(f"【本轮导演扰动】{directive.strip()}")
+
+    fact_lines.append("【本轮各分场真实发生的行动与台词（忠实还原，不可违背）】")
+    for place, items in by_place.items():
+        fact_lines.append(f"\n■ 场景：{place}")
+        for rec in items:
+            actor = rec.get("actor", "")
+            if rec.get("failed"):
+                fact_lines.append(f"- {actor}：保持沉默旁观，未开口。")
+                continue
+            parts = []
+            if rec.get("gesture"):
+                parts.append(rec["gesture"])
+            if rec.get("line"):
+                parts.append(f"说：「{rec['line']}」")
+            if rec.get("action") == "move" and rec.get("move_to"):
+                parts.append(f"随后起身离开前往「{rec['move_to']}」")
+            if not parts:
+                parts.append("静观局势，暂未表态")
+            fact_lines.append(f"- {actor}：{'；'.join(parts)}。")
+
+    user_parts = []
+    if after_hits:
+        user_parts.append("【世界设定·当前环境】\n" + "\n".join("- " + h["content"] for h in after_hits))
+    if retry_hint:
+        user_parts.append("【上次未通过的原因，本次必须修正】\n" + str(retry_hint))
+    user_parts.append("\n".join(fact_lines))
+    user_parts.append("请直接开始撰写本回合的小说体散文正文：")
+    messages.append({"role": "user", "content": "\n\n".join(user_parts)})
+    return messages
+
+
 def build_session(cards_present, directive, world_hits, snap,
                   history=None, after_hits=None,
                   active_consequences=None, demo_hits=None, retry_hint=None):

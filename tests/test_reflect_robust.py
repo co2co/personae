@@ -109,22 +109,18 @@ def _reflect_user_prompt(monkeypatch):
 
 
 def test_reflect_schema_is_minimal_and_ordered(monkeypatch):
-    """纪官 schema 只剩簿记字段，且顺序仍是「秘密 → 位置 → 状态」。
+    """纪官 schema 只剩秘密簿记三字段，顺序为曝光 → 起疑 → 把柄消除。
 
-    两件事都要守住：
-      1. 顺序（v0.28.4 治截断）：秘密簿记前置，条目短而脆弱的 location_updates 紧随其后，
-         被 max_tokens 截断时先牺牲后面的长条目，而不是丢位置记录。
-      2. 字段集合（2026-11-08 纪官瘦身）：relations / actions / goals / scene_shift /
-         secret_touches 不得回来——它们让记账层替叙事层做创意决定。
+    瘦身守护：relations / actions / goals / scene_shift / secret_touches /
+    location_updates / state_updates 不得回来。
     """
     prompt = _reflect_user_prompt(monkeypatch)
     i_exp = prompt.index('"secret_exposures"')
     i_sus = prompt.index('"secret_suspicions"')
     i_hrd = prompt.index('"handle_releases"')
-    i_loc = prompt.index('"location_updates"')
-    i_state = prompt.index('"state_updates"')
-    assert i_exp < i_sus < i_hrd < i_loc < i_state
-    for gone in ('"relations"', '"actions"', '"goals"', '"scene_shift"', '"secret_touches"'):
+    assert i_exp < i_sus < i_hrd
+    for gone in ('"relations"', '"actions"', '"goals"', '"scene_shift"',
+                 '"secret_touches"', '"location_updates"', '"state_updates"'):
         assert gone not in prompt, "纪官 schema 不应再要求 %s" % gone
 
 

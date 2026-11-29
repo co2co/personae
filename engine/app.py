@@ -27,6 +27,7 @@ import llm
 import narrative_clean
 import logger
 import memory
+import multi_brain
 import prompter
 import store
 import world as world_mod
@@ -422,7 +423,17 @@ def delete_drama_route(name):
 
 @app.get("/api/config")
 def get_config():
-    return jsonify(llm.config_view())
+    sid = (request.args.get("session") or "").strip()
+    world_name = (request.args.get("world") or "").strip()
+    char_names = None
+    if sid and not world_name:
+        snap = memory.load(sid)
+        if snap and snap.get("present"):
+            char_names = list(snap["present"])
+            world_name = (snap.get("world") or "").strip() or "default"
+    if char_names is None and world_name:
+        char_names = store.list_characters_by_world(world_name)
+    return jsonify(llm.config_view(world_name=world_name or None, character_names=char_names))
 
 
 @app.post("/api/config")
@@ -432,15 +443,146 @@ def post_config():
     return jsonify(llm.save_config(body))
 
 
+@app.post("/api/config/profiles")
+def create_config_profile():
+    """新建命名 LLM 档案：{name, config, set_main?}。重名返回 409。"""
+    body = request.get_json(force=True) or {}
+    try:
+        view = llm.create_profile(
+            body.get("name"),
+            body.get("config") or {},
+            set_main=bool(body.get("set_main", False)),
+        )
+        return jsonify(view)
+    except llm.ConflictError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.put("/api/config/profiles/<path:name>")
+def update_config_profile(name):
+    """更新指定命名档案：{config}。"""
+    body = request.get_json(force=True) or {}
+    cfg_payload = body.get("config") if isinstance(body.get("config"), dict) else body
+    try:
+        return jsonify(llm.update_profile(name, cfg_payload))
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.delete("/api/config/profiles/<path:name>")
+def delete_config_profile(name):
+    """删除未使用的命名档案；仅剩 1 个返回 400，使用中返回 409。"""
+    try:
+        return jsonify(llm.delete_profile(name))
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except llm.ConflictError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/config/main")
+def set_main_config_profile():
+    """切换主 LLM 档案：{name}。"""
+    body = request.get_json(force=True) or {}
+    try:
+        return jsonify(llm.set_main_profile(body.get("name")))
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.put("/api/config/entities/<entity_id>")
+def put_entity_binding(entity_id):
+    """保存指定实体的 LLM 绑定与参数覆写。"""
+    body = request.get_json(force=True) or {}
+    try:
+        return jsonify(llm.set_entity_binding(entity_id, body))
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/config/models")
+def fetch_config_models():
+    """拉取端点在线可用模型列表（收到脱敏掩码时自动还原原库密钥）。"""
+    body = request.get_json(force=True) or {}
+    st = llm.load_store()
+    profile_name = body.get("profile")
+    base_url = body.get("base_url")
+    api_key = body.get("api_key")
+    if profile_name and profile_name in st["profiles"]:
+        p = st["profiles"][profile_name]
+        if not base_url:
+            base_url = p.get("base_url")
+        if api_key is None or api_key == llm.API_KEY_MASK:
+            api_key = p.get("api_key")
+    elif api_key == llm.API_KEY_MASK:
+        api_key = st["profiles"][st["main_profile"]].get("api_key", "")
+    try:
+        models = llm.list_models(base_url, api_key)
+        return jsonify({"ok": True, "models": models, "message": f"获取到 {len(models)} 个可用模型"})
+    except Exception as exc:
+        return jsonify({"ok": False, "models": [], "error": str(exc), "message": str(exc)})
+
+
 @app.post("/api/config/test")
 def test_config():
-    """测试后端连通性，返回模型列表或错误。"""
-    body = request.get_json(force=True)
+    """三模式测连：按实体（支持草稿 override）/ 按档案（支持表单草稿）/ 扁平直测。"""
+    body = request.get_json(force=True) or {}
+    st = llm.load_store()
+    effective_meta = None
+
+    if body.get("entity"):
+        eff, meta = llm.resolve_entity_config(
+            st,
+            entity_id=body.get("entity"),
+            binding_override=body.get("override"),
+        )
+        base_url = eff.get("base_url")
+        api_key = eff.get("api_key")
+        effective_meta = meta
+    elif body.get("profile"):
+        pname = str(body.get("profile")).strip()
+        base_p = dict(st["profiles"].get(pname) or st["profiles"][st["main_profile"]])
+        draft = body.get("config") if isinstance(body.get("config"), dict) else {}
+        merged = dict(base_p)
+        merged.update(draft)
+        norm_p = llm._normalize_profile(merged, existing_api_key=base_p.get("api_key", ""))
+        base_url = norm_p.get("base_url")
+        api_key = norm_p.get("api_key")
+        effective_meta = {
+            "profile": pname,
+            "model": norm_p.get("model", ""),
+            "base_url": base_url,
+            "temperature": norm_p.get("temperature"),
+            "max_tokens": norm_p.get("max_tokens"),
+        }
+    else:
+        base_url = body.get("base_url")
+        api_key = body.get("api_key")
+        if api_key == llm.API_KEY_MASK:
+            api_key = st["profiles"][st["main_profile"]].get("api_key", "")
+
     try:
-        models = llm.list_models(body.get("base_url"), body.get("api_key"))
-        return jsonify({"ok": True, "models": models})
+        models = llm.list_models(base_url, api_key)
+        msg = f"连接成功，发现 {len(models)} 个模型"
+        if effective_meta:
+            msg += f"（档案：{effective_meta.get('profile')} · 目标模型：{effective_meta.get('model') or '自动'}）"
+        return jsonify({"ok": True, "models": models, "message": msg, "effective": effective_meta})
     except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)})
+        err = str(exc)
+        if effective_meta:
+            label = effective_meta.get("entity_label") or effective_meta.get("profile") or ""
+            err = f"[{label}] {err}"
+        return jsonify({"ok": False, "error": err, "message": err, "effective": effective_meta})
 
 
 @app.get("/api/writer")
@@ -647,70 +789,28 @@ def act():
         else:
             logger.debug("scene", "指令未明说场景变化，沿用当前场景")
 
-        # 世界书：剔除潜伏秘密条目（秘密不进 prompt，只在角色块里按已知状态提示）
+        # 世界书：角色脑阶段按各自可见语料独立扫描；写手只提取 demo 写法示范，不再重复投喂全量世界书
         world_name = cards_present[present[0]].get("world", "") if present else ""
         entries = store.load_world(world_name)
-        history = [m.get("content", "") for m in memory.load_chat(sid)[-WORLDBOOK_SCAN_WINDOW:]]
-        # include_secret=True：秘密命中仍要返回（供 wb_meta 的「排除秘密」清单与编辑器
-        # 预览可见），但 scan 已让它们不占 max_entries 配额，不会挤掉真正注入的设定。
-        scan_res = world_mod.scan_detail(entries, history, directive=directive,
-                                         default_depth=RECENT_FOR_SCAN, character=None,
-                                         include_secret=True, round=brief["round"])
-        hits_all = scan_res["hits"]
-        dropped_hits = scan_res["dropped"]
-        # 写法示范条目（demo）单独拆出：它们是「怎么写」的 few-shot 范例，不混入世界设定
-        demo_hits = [e for e in hits_all if e.get("demo")]
-        world_hits = [e for e in hits_all if not e.get("secret") and not e.get("demo")]
-        before_hits = [e for e in world_hits if e.get("position", "before") == "before"]
-        after_hits = [e for e in world_hits if e.get("position", "before") == "after"]
-        secret_hits = [e for e in hits_all if e.get("secret")]
-
-        wb_meta = _worldbook_meta(entries, before_hits, after_hits, secret_hits,
-                                  dropped=dropped_hits, stats=scan_res["stats"])
-        drop_clause = (" ｜ 截断 " + str(len(dropped_hits)) + " 条") if dropped_hits else ""
-        logger.info("worldbook",
-                    "世界书「" + world_name + "」扫描 " + str(wb_meta["total"]) + " 条："
-                    "常量 " + str(len(wb_meta["constants"]))
-                    + " ｜ before 命中 " + str(len(wb_meta["before"]))
-                    + " ｜ after 命中 " + str(len(wb_meta["after"]))
-                    + " ｜ 排除秘密 " + str(len(wb_meta["secret_excluded"])) + "（不注入 prompt）"
-                    + drop_clause,
-                    meta=wb_meta)
+        rd_now = brief["round"]
+        demo_hits = [
+            e for e in entries
+            if e.get("enabled", True) and e.get("demo") and not (e.get("first_round") and rd_now > 1)
+        ]
+        before_hits = []
+        after_hits = []
 
         history = memory.load_chat(sid)
-        def _assemble(retry_hint=None):
-            """装配一次提示词。retry_hint 非空时带上「上一版未通过的原因」——
-            重试若不给模型新信息，等于同一个请求原样重打，实测没有意义。"""
-            return prompter.build_session(
-                cards_present, directive, before_hits, snap,
-                history=history,
-                after_hits=after_hits,
-                active_consequences=brief.get("active_consequences") or [],
-                demo_hits=demo_hits,
-                retry_hint=retry_hint,
-            )
-
-        messages = _assemble()
-        tok = sum(prompter.count_tokens(m.get("content", "")) for m in messages)
-        # 计算世界书落点标注：before 命中全部进首条 system 段；after 命中并入末尾 user 消息
-        # 的「【世界设定·当前环境】」块（生成点前最后一瞥，近因最强）。高级用户可据此逐段核对。
-        prompt_ann = {}
-        if before_hits and messages:
-            prompt_ann[0] = "世界书·before"
-        for i, m in enumerate(messages):
-            if "【世界设定·当前环境】" in (m.get("content") or ""):
-                prompt_ann[i] = "世界书·after"
-        logger.info("prompt", "组装提示词：" + str(len(messages)) + " 段 ｜ 约 " + str(tok) + " token"
-                    + "（系统层 " + str(1 + len(before_hits)) + " ｜ after " + str(len(after_hits))
-                    + " ｜ 历史 " + str(len(history)) + "）",
-                    meta={"full": {"messages": messages, "annotations": prompt_ann}})
     except Exception as exc:
         logger.error("error", "生成流程准备阶段异常：" + repr(exc))
         return jsonify({"error": str(exc)}), 500
 
+    narrator_eff, narrator_meta = llm.resolve_entity_config(entity_id="narrator")
+
     def _resolve(name, raw):
-        # 请求体未给时回退配置；配置缺失（如测试桩返回 None）再回退代码默认值，避免 int(None) 崩溃
-        v = raw if raw is not None else llm.setting(name)
+        v = raw if raw is not None else narrator_eff.get(name)
+        if v is None:
+            v = llm.setting(name)
         return v if v is not None else llm.DEFAULTS[name]
 
     params = {
@@ -721,8 +821,18 @@ def act():
     }
 
     def events():
-        model = llm.setting("model")
-        logger.info("model", "远程模型开始生成（" + str(model) + "）…")
+        model = narrator_meta.get("model") or llm.setting("model")
+        profile_name = narrator_meta.get("profile") or llm.DEFAULT_PROFILE_NAME
+        logger.info("model", f"远程模型开始生成（{profile_name} · {model}）…")
+        yield "data: " + json.dumps({
+            "meta": {
+                "entity_id": "narrator",
+                "entity_label": narrator_meta.get("entity_label", "主叙事写手"),
+                "profile": profile_name,
+                "model": model,
+                "inherited": bool(narrator_meta.get("inherited", True)),
+            }
+        }, ensure_ascii=False) + "\n\n"
 
         def _generate_once(cur_params, box, msgs, stats):
             """单次流式生成，逐块回传；全文累积进 box["text"]，插桩数据进 stats。
@@ -742,7 +852,7 @@ def act():
             reply_text = []
             first = True
             try:
-                for chunk in llm.stream(msgs, stats=stats, **cur_params):
+                for chunk in llm.stream(msgs, stats=stats, entity_id="narrator", **cur_params):
                     if first:
                         first = False
                         logger.success("model", "首 token 已到达，模型正在输出…")
@@ -759,50 +869,70 @@ def act():
         # 复读检测用的历史正文（不含本轮，因尚未落盘）
         history_texts = [m.get("content", "") for m in history if m.get("role") == "assistant"]
 
-        # 首 token 前先发「思考中」状态
-        yield "data: " + json.dumps({"status": "模型思考中…"}, ensure_ascii=False) + "\n\n"
+        # ---- 阶段一：真实多脑分场博弈（跨分场物理隔离 + 同分场内序贯接话） ----
+        round_results = []
+        for mb_ev in multi_brain.run_multi_brain_round(
+            sid=sid,
+            snap=snap,
+            cards_present=cards_present,
+            world_entries=entries,
+            directive=directive,
+            active_consequences=brief.get("active_consequences") or [],
+        ):
+            ev_type = mb_ev.get("type")
+            if ev_type == "entity_start":
+                label = f"[思考中] {mb_ev['char']}（{mb_ev.get('profile') or ''} · {mb_ev.get('model') or ''}）"
+                yield "data: " + json.dumps({"entity_start": mb_ev, "status": label}, ensure_ascii=False) + "\n\n"
+            elif ev_type == "entity_done":
+                yield "data: " + json.dumps({"entity_done": mb_ev}, ensure_ascii=False) + "\n\n"
+            elif ev_type == "round_settled":
+                round_results = mb_ev.get("results") or []
+                yield "data: " + json.dumps({
+                    "turn_settled": True,
+                    "snapshot": player_view(snap),
+                    "status": "角色决策完成，写手正在渲染正文…",
+                }, ensure_ascii=False) + "\n\n"
 
-        # 生成 → 净身 → 「到底有没有正文」判定，必要时重试。三段必须连成一体：拒答判定只能
-        # 在净身之后做（拒答前言会被净身逐行剥掉），而重试又要回到生成，所以拆不成先后两步。
-        #
-        # 为什么要拦整条拒答（移植 nsfw 线 c4537c4，其会话 b0e64336 实测）：模型整条拒绝时
-        # 吐出的「很抱歉，我无法执行该请求。」一旦落进正式历史，就作为 assistant 轮常驻上下文，
-        # 变成后续轮次的拒答范例——一次拒绝往往演变成连锁拒绝；纪官还会拿它当正文做状态簿记，
-        # 写出来的全是垃圾。
-        #
-        # 为什么敢自动重试：引擎瘦身时撤的是「复读即重生成」，那是在作者已经写出的好戏与一版
-        # 更差的戏之间二选一；拒答不是戏，没有任何值得保住的东西，重来只有收益。
-        # 前端在 done.reply 时用规范正文整段覆盖流式气泡（static/index.html），中途吐出的拒答
-        # 字样会被最终正文替换掉，无需额外清理。
-        #
-        # 变量名刻意避开 messages：events() 内一旦对它赋值，Python 就按「本函数有赋值」把它判成
-        # 局部变量，遮蔽外层 act() 的同名格子，_generate_once 闭包读取时直接 NameError
-        # （见 _generate_once 的教训注释；tests/test_generate_stream.py 有静态护栏）。
-        active = messages
+        # ---- 阶段二：忠实写手流式散文渲染 ----
+        def _assemble_narrator(retry_hint=None):
+            return prompter.build_multi_brain_narrator(
+                snap,
+                round_results,
+                before_hits,
+                directive=directive,
+                history=history,
+                after_hits=after_hits,
+                demo_hits=demo_hits,
+                retry_hint=retry_hint,
+            )
+
+        active = _assemble_narrator()
+        tok = sum(prompter.count_tokens(m.get("content", "")) for m in active)
+        prompt_ann = {}
+        if before_hits and active:
+            prompt_ann[0] = "世界书·before"
+        for i, m in enumerate(active):
+            if "【世界设定·当前环境】" in (m.get("content") or ""):
+                prompt_ann[i] = "世界书·after"
+        logger.info("prompt", "组装忠实写手提示词：" + str(len(active)) + " 段 ｜ 约 " + str(tok) + " token"
+                    + "（角色行动 " + str(len(round_results)) + " 条 ｜ 历史 " + str(len(history)) + "）",
+                    meta={"full": {"messages": active, "annotations": prompt_ann}})
         attempt = 0
         full = ""
         while True:
             box = {"text": "", "failed": False}
-            # 每轮新建：上一轮被拦下的统计若残留，日志会把「本轮干净」误报成「又拦了一次」。
             gen_stats = {}
             for item in _generate_once(params, box, active, gen_stats):
                 yield item
             if box["failed"]:
-                # 流异常已 yield error，直接终止
                 return
             raw = box["text"]
             logger.info("model", "模型输出完成，共 " + str(len(raw)) + " 字" + _usage_note(gen_stats))
-            # 思考闸拦截计数只在本轮真拦到东西时出声：模型正常写正文时一条日志都不多。
             if gen_stats.get("think_stripped"):
                 logger.warn("model", "思考闸：拦下 " + str(gen_stats["think_stripped"])
                             + " 个思考块" + ("，且流结束时仍停在块内（正文被切在思考里）"
                                              if gen_stats.get("think_truncated") else ""))
-            # 叙事净身：剥离模型倒进正文的元信息（安全前言 / 铁律复述 / 导演推演笔记 /
-            # 后果清单 / 下回合预告），与 prompter 的「输出纪律」双保险。
-            # 必须在 present 校验 / 背景自检 / reflect / 落盘之前，使下游都吃到干净正文。
             cleaned = narrative_clean.clean_narrative(raw)
-            # 两种「没拿到正文」都要拦：整条拒答（净身对它没有内容可剥，剥完还是那句拒绝），
-            # 以及正文只剩元标题、被剥成空串——后者若放行，历史里会多出一条空 assistant 轮。
             if cleaned and not narrative_clean.is_refusal(cleaned):
                 full = cleaned
                 break
@@ -826,14 +956,11 @@ def act():
             yield "data: " + json.dumps(
                 {"status": "模型本轮未交付正文，正在重试（第 " + str(attempt) + " 次）…"},
                 ensure_ascii=False) + "\n\n"
-            # 把上一版被拦下的原因回喂进下一次装配：带上模型自己写的那句话的开头，比只说
-            # 「重试一次」有效——它至少知道上一版是怎么死掉的。正文被思考闸整轮吞掉时 raw
-            # 是空串，此时不能留一句「上一版的开头是：」再无下文。
             head = re.sub(r"\s+", " ", raw)[:120]
-            active = _assemble(
+            active = _assemble_narrator(
                 "上一版没有交付正文，原因：" + reason + "。"
                 + ("上一版的开头是：" + head + "\n" if head else "上一版没有可见正文。\n")
-                + "这一版直接写正文：不要前言，不要拒绝，不要解释你能写或不能写什么。")
+                + "这一版直接忠实描写本轮各分场真实发生的行动与台词：不要前言，不要拒绝，不要解释。")
 
         # 复读检测：只检测、只报告，不重写（2026-11-08 引擎瘦身）
         # 旧版命中即「温度减半 + 追加反照抄约束」整段重生成：那是把作者已经看到的戏丢掉重来。
@@ -940,7 +1067,8 @@ def end_session():
     history = memory.load_chat(sid)
     try:
         messages = prompter.build_summary(snap, history)
-        summary = llm.complete(messages, max_tokens=900, temperature=0.7, timeout=120)
+        summary = llm.complete(messages, max_tokens=900, temperature=0.7, timeout=120,
+                               entity_id="narrator")
     except Exception as exc:
         logger.error("ending", "总结生成失败：" + repr(exc))
         return jsonify({"error": str(exc)}), 500

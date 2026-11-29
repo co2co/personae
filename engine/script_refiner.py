@@ -222,6 +222,7 @@ def refine_script(script: str, world_name: str | None = None,
         timeout=timeout if timeout is not None else _REFINE_TIMEOUT,
         frequency_penalty=0.0,
         presence_penalty=0.0,
+        entity_id="chronicler",
     )
     raw = extract_json(text)
     return sanitize_refiner(raw)

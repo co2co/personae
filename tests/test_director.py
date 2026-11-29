@@ -326,54 +326,22 @@ def test_update_locations_normalizes_synonym_keys():
     assert snap["locations"][A]["place"] == "客厅"
 
 
-def test_reflect_records_location_updates(monkeypatch):
-    """reflect 归档 location_updates：纪官上报的逐人位置落进快照 locations。"""
+def test_reflect_ignores_location_and_state_updates(monkeypatch):
+    """纪官瘦身后不再写入 location_updates 或 state_updates，也不覆写多脑维护的 locations。"""
     import json as _json
-    snap = {"scene": {"round": 8}, "present": [A, B], "relations": {},
-            "actions": {A: "移动", B: "移动"}, "silent_rounds": {},
-            "secrets": [], "facts": [], "states": {}, "goals": {}, "ledger": []}
-    payload = {"actions": {A: "进电梯", B: "进电梯"},
-               "location_updates": [
-                   {"who": A, "place": "电梯内"},
-                   {"who": B, "place": "电梯内"}]}
+    snap = {"scene": {"round": 8, "place": "大殿"}, "present": [A, B], "relations": {},
+            "actions": {}, "silent_rounds": {},
+            "secrets": [], "facts": [], "states": {}, "goals": {}, "ledger": [],
+            "locations": {A: {"place": "偏殿", "round": 8, "source": "multi_brain"}}}
+    payload = {"location_updates": [{"who": A, "place": "电梯内"}, {"who": B, "place": "电梯内"}],
+               "state_updates": [{"subject": "木门", "value": "已反锁"}]}
     monkeypatch.setattr(director.llm, "complete",
                         lambda *a, **k: _json.dumps(payload, ensure_ascii=False))
     monkeypatch.setattr(director.memory, "load", lambda sid: snap)
     monkeypatch.setattr(director.memory, "save", lambda sid, s: None)
-    out = director.reflect("sid", f"{A}和{B}退进电梯。")
-    assert out["locations"][A]["place"] == "电梯内"
-    assert out["locations"][B]["place"] == "电梯内"
-    assert out["locations"][A]["round"] == 8
-
-
-def test_reflect_location_fallback_only_for_characters_in_narrative(monkeypatch):
-    """位置兜底只填「正文或指令写到过」的角色（v2.1.1）。
-
-    起因：`present` 已从在场名单改为名册（全员）。旧兜底对全名册用 scene.place 占位，
-    等于把正文没写的人也搬进这一场——寝殿独处那一轮，六个人全被记在寝殿，下一轮
-    [本轮场面] 就照着错的记录分场。判据改为「本轮正文或导演指令点到过这个名字」，
-    没点到的人留空，由 [本轮场面] 的「位置未更新」如实交代。
-    """
-    import json as _json
-    monkeypatch.setattr(director.llm, "complete",
-                        lambda *a, **k: _json.dumps({"actions": {},
-                                                     "location_updates": []},
-                                                    ensure_ascii=False))
-    monkeypatch.setattr(director.memory, "save", lambda sid, s: None)
-    snap = {"scene": {"round": 1, "place": "书房"}, "present": [A, B, C],
-            "relations": {}, "actions": {}, "silent_rounds": {}, "secrets": [],
-            "facts": [], "states": {}, "goals": {}, "ledger": [], "locations": {}}
-    monkeypatch.setattr(director.memory, "load", lambda sid: snap)
-    director.reflect("sid", A + "：把门关上。")   # 正文只写到 A
-    assert snap["locations"][A]["place"] == "书房"
-    assert B not in snap["locations"] and C not in snap["locations"], \
-        "正文未写到的名册成员不该被兜底搬进当前场景"
-
-    # 导演指令是权威设定：指令点名的人同样算「本轮写过」，兜底照填。
-    snap["locations"] = {}
-    director.reflect("sid", A + "：把门关上。", "让" + B + "从外面回来。")
-    assert snap["locations"][B]["place"] == "书房"
-    assert C not in snap["locations"]
+    out = director.reflect("sid", f"{A}和{B}退进电梯，木门已反锁。")
+    assert out["locations"] == {A: {"place": "偏殿", "round": 8, "source": "multi_brain"}}
+    assert out["states"] == {}
 
 
 def test_exposure_requires_real_transfer_via(monkeypatch):
@@ -664,17 +632,18 @@ def test_reflect_survives_string_actions(monkeypatch):
 
 
 def test_reflect_survives_string_list_fields(monkeypatch):
-    """state_updates 等列表字段混入字符串时，reflect 不得抛错。"""
+    """secret_suspicions 等列表字段混入字符串时，reflect 不得抛错且保留合法条目。"""
     snap = {"scene": {"round": 5}, "present": [A, B], "relations": {},
             "actions": {A: "翻看物资", B: "清点药品"}, "silent_rounds": {},
-            "secrets": [], "facts": [], "states": {}, "goals": {}, "ledger": []}
+            "secrets": [{"owner": A, "known_by": [], "holders": [],
+                         "content": "秘密内容", "state": "潜伏", "suspicions": []}],
+            "facts": [], "states": {}, "goals": {}, "ledger": []}
     payload = {
         "actions": {A: "翻看物资", B: "清点药品"},
-        "state_updates": ["门坏了", {"subject": "木门", "value": "已撞裂"}],
         "secret_exposures": "角色甲得知了秘密",
-        "secret_suspicions": [None, "角色乙起疑"],
+        "secret_suspicions": [None, "角色乙起疑",
+                              {"owner": A, "by": B, "evidence": f"{B}退开半步"}],
         "handle_releases": "把柄没了",
-        "secret_touches": "都碰到了",
     }
     reply = f"{A}翻看物资。\n木门被撞裂，{B}退开半步。"
     monkeypatch.setattr(director.llm, "complete",
@@ -683,60 +652,8 @@ def test_reflect_survives_string_list_fields(monkeypatch):
     monkeypatch.setattr(director.memory, "save", lambda sid, s: None)
     out = director.reflect("sid", reply)
     # 合法的 dict 元素仍被正常记账（防御不是丢弃整个字段）
-    assert any("木门" in k for k in out["states"]), out["states"]
-
-
-# ---- 人物位置兜底（v0.31.1）----
-# 纪官偶发漏报 location_updates（relations/goals 膨胀把该字段顶出截断区）时，
-# 兜底用 scene.place 给仍无位置记录的在场角色填最小正确值，避免左栏整片「位置未记录」。
-
-def test_reflect_location_fallback_fills_missing(monkeypatch):
-    """纪官未报 location_updates 时，在场角色用 scene.place 兜底填充。"""
-    import json as _json
-    snap = {"scene": {"round": 3, "place": "大殿"}, "present": [A, B],
-            "relations": {}, "actions": {A: "站立", B: "站立"},
-            "silent_rounds": {}, "secrets": [], "facts": [], "states": {},
-            "goals": {}, "ledger": []}
-    payload = {"actions": {A: "站立", B: "站立"}}  # 无 location_updates
-    monkeypatch.setattr(director.llm, "complete",
-                        lambda *a, **k: _json.dumps(payload, ensure_ascii=False))
-    monkeypatch.setattr(director.memory, "load", lambda sid: snap)
-    monkeypatch.setattr(director.memory, "save", lambda sid, s: None)
-    out = director.reflect("sid", f"{A}和{B}立在原地。")
-    assert out["locations"][A]["place"] == "大殿"
-    assert out["locations"][B]["place"] == "大殿"
-    assert out["locations"][A]["round"] == 3
-
-
-def test_reflect_location_fallback_preserves_reported(monkeypatch):
-    """纪官已报的精确位置不被兜底覆盖；只补漏报者。"""
-    import json as _json
-    snap = {"scene": {"round": 4, "place": "大殿"}, "present": [A, B],
-            "relations": {}, "actions": {}, "silent_rounds": {},
-            "secrets": [], "facts": [], "states": {}, "goals": {}, "ledger": []}
-    payload = {"location_updates": [{"who": A, "place": "偏殿"}]}  # 只报 A
-    monkeypatch.setattr(director.llm, "complete",
-                        lambda *a, **k: _json.dumps(payload, ensure_ascii=False))
-    monkeypatch.setattr(director.memory, "load", lambda sid: snap)
-    monkeypatch.setattr(director.memory, "save", lambda sid, s: None)
-    out = director.reflect("sid", f"{A}进了偏殿，{B}仍立在原处。")
-    assert out["locations"][A]["place"] == "偏殿"  # 保留纪官精确值
-    assert out["locations"][B]["place"] == "大殿"  # 漏报者兜底
-
-
-def test_reflect_location_fallback_skips_without_scene_place(monkeypatch):
-    """scene.place 本身为空时无从兜底，不填也不报错。"""
-    import json as _json
-    snap = {"scene": {"round": 5}, "present": [A], "relations": {},
-            "actions": {}, "silent_rounds": {}, "secrets": [], "facts": [],
-            "states": {}, "goals": {}, "ledger": []}
-    payload = {"actions": {}}
-    monkeypatch.setattr(director.llm, "complete",
-                        lambda *a, **k: _json.dumps(payload, ensure_ascii=False))
-    monkeypatch.setattr(director.memory, "load", lambda sid: snap)
-    monkeypatch.setattr(director.memory, "save", lambda sid, s: None)
-    out = director.reflect("sid", f"{A}沉默。")
-    assert out.get("locations", {}) == {}
+    assert out["secrets"][0]["state"] == "起疑"
+    assert any(x.get("by") == B for x in out["secrets"][0].get("suspicions", []))
 
 
 # ---- 名册不再收缩（v2.1.0 拆职责）----
@@ -937,40 +854,13 @@ def _bare_snap(round_no=5, present=None):
             "goals": {}, "ledger": []}
 
 
-def test_locations_drop_names_absent_from_reply(monkeypatch):
-    """同理，没出场的角色不得被写进 locations（虚报会把下一轮分场带偏）。"""
+def test_reflect_leaves_locations_untouched(monkeypatch):
+    """纪官不再从正文反推位置：locations 保持原样（由多脑 move_to 独占维护）。"""
     snap = _bare_snap()
     payload = {"location_updates": [{"who": A, "place": "库房"},
                                     {"who": B, "place": "某处甲"}]}
     out = _reflect_payload(monkeypatch, snap, f"{A}进了库房。", payload)
-    assert A in out["locations"]
-    assert B not in out["locations"]      # 正文没提到 B，不许替他占位
+    assert out.get("locations", {}) == {}
 
-
-def _reflect_payload(monkeypatch, snap, reply, payload):
-    import json as _json
-    monkeypatch.setattr(director.llm, "complete",
-                        lambda *a, **k: _json.dumps(payload, ensure_ascii=False))
-    monkeypatch.setattr(director.memory, "load", lambda sid: snap)
-    monkeypatch.setattr(director.memory, "save", lambda sid, s: None)
-    director.reflect("sid", reply)
-    return snap
-
-
-def _bare_snap(round_no=5, present=None):
-    return {"scene": {"round": round_no, "place": "某处甲", "time": "", "weather": ""},
-            "present": present or [A, B], "relations": {}, "actions": {},
-            "silent_rounds": {}, "secrets": [], "facts": [], "states": {},
-            "goals": {}, "ledger": []}
-
-
-def test_locations_drop_names_absent_from_reply(monkeypatch):
-    """同理，没出场的角色不得被写进 locations（虚报会把下一轮分场带偏）。"""
-    snap = _bare_snap()
-    payload = {"location_updates": [{"who": A, "place": "库房"},
-                                    {"who": B, "place": "某处甲"}]}
-    out = _reflect_payload(monkeypatch, snap, f"{A}进了库房。", payload)
-    assert A in out["locations"]
-    assert B not in out["locations"]      # 正文没提到 B，不许替他占位
 
 

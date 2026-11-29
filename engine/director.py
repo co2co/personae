@@ -618,7 +618,8 @@ def init_relations(cards_present):
         # len(present) 会抛 NameError，被外层 except 吞掉——缺口推断因此从未真正调用过模型。
         raw = llm.complete(prompt, max_tokens=max(700, 180 * max(len(cards_present), 4)),
                            temperature=0.4, timeout=60,
-                           frequency_penalty=0.0, presence_penalty=0.0)
+                           frequency_penalty=0.0, presence_penalty=0.0,
+                           entity_id="chronicler")
         data = _extract_json(raw)
         if data and isinstance(data.get("relations"), dict):
             llm_rel = {k: v for k, v in data["relations"].items() if v}
@@ -816,7 +817,8 @@ def init_address(snap):
         # 双向称呼条目数随人数平方增长，给窄了会在半途截断（现已有 _salvage_json 兜底）。
         raw = llm.complete(prompt, max_tokens=max(600, 120 * max(len(present), 4)),
                            temperature=0.4, timeout=60,
-                           frequency_penalty=0.0, presence_penalty=0.0)
+                           frequency_penalty=0.0, presence_penalty=0.0,
+                           entity_id="chronicler")
     except Exception:
         return {}
     data = _extract_json(raw)
@@ -896,53 +898,26 @@ def reflect(sid, reply, directive=""):
             line += "\n    · 事实锚点词：" + keys
         sec_lines.append(line)
     secret_text = "\n".join(sec_lines) or "（无秘密）"
-    # 既有状态键回喂：不把键名摆出来，纪官就会为同一对象造同义新键（压测实证 20 轮造出
-    # 3 个「角色B手臂*」），覆盖式存储退化成追加式。列出既有键，要求沿用、勿造同义键。
-    st_text = "、".join(sorted((snap.get("states") or {}).keys())) or "（无）"
-    # 既有位置回喂：纪官须知道谁上一轮在哪，才能在本轮移动后正确更新、而非另造同义键。
-    loc_lines = [f"{k}：{(snap['locations'][k].get('place') or '')}"
-                 for k in sorted((snap.get("locations") or {}).keys())]
-    loc_text = "；".join(loc_lines) or "（无）"
-    # 当前场景锚点回喂：给「原地未动的在场角色」一个基准地点。无此锚点时，模型判定
-    # 「谁都没移动＝没有位置变化＝不报 location_updates」，整轮漏报导致左栏【人物位置】
-    # 全员缺席（一次真实会话：朝会开局 6 人皆「停在原处」，actions 正常、locations 全空）。
-    # 位置是物理事实而非猜测，喂了场景地点，原地未动者至少能报到场景基准处。
-    _sc = snap.get("scene") or {}
-    scene_text = "｜".join(x for x in (_sc.get("place"), _sc.get("time"), _sc.get("weather")) if x) or "（无）"
     # 导演指令回喂：关键事实（群演死亡等）可能只由导演指令承载、正文未复述甚至弱化。
     # 仅当指令非空时占一行，自然推演轮零开销。指令是环境推手的权威设定，优先级高于正文。
     dir_block = ("\n本轮导演指令（环境推手设定，权威，正文与其冲突时以指令为准）：\n" + directive + "\n") if directive else ""
 
     prompt = [
         {"role": "system",
-         "content": "你是关系沙盘的纪官。只做簿记：归档本轮秘密的知情变化，记录各角色当前位置与物件现状。只输出一个 JSON 对象，不要任何解释或 Markdown 代码块。"},
+         "content": "你是关系沙盘的纪官。只做簿记：归档本轮秘密的知情变化与把柄变更。只输出一个 JSON 对象，不要任何解释或 Markdown 代码块。"},
         {"role": "user", "content": (
             f"在场角色：{', '.join(present)}\n"
             f"秘密与把柄现状：\n{secret_text}\n"
-            f"既有状态键：{st_text}\n"
-            f"既有位置：{loc_text}\n"
-            f"当前场景：{scene_text}\n"
             f"{dir_block}"
             f"本轮叙事：\n{reply}\n\n"
-            # 纪官字段的归属（2026-11-08 引擎瘦身，simon 裁决）
-            # 纪官只留三样簿记：秘密知情变化（exposures/suspicions/handle_releases）、
-            # 人物位置（location_updates）、物件现状（state_updates）。删掉五样：
-            #   relations——纪官把关系压成 ≤30 字标签覆盖作者手写的细部（审计 P3：
-            #     「他知道台阶是他递的」这类戏剧信息从 R2 起再也看不到）。关系归作者，
-            #     由角色卡 relations 固化进 snap["relations"]，恒定回注、不再被模型改写。
-            #   goals——短期目标是引擎替角色想的意图，与角色卡的核心渴望/恐惧重复供给；
-            #   actions——只为「久未登场提醒」服务，提醒机器一并删除；
-            #   scene_shift——场景由导演指令决定，见 scene.resolve；
-            #   secret_touches——只为发酵压力服务，压力机器一并删除。
-            # 字段顺序仍是截断优先级：条目短而脆弱的物理事实排在秘密簿记之后，
-            # 保证被 max_tokens 截断时先丢冗长条目而不是丢位置（v0.31.1 的教训）。
+            # 纪官字段的归属（引擎瘦身）：
+            # 纪官只做秘密簿记（secret_exposures / secret_suspicions / handle_releases）。
+            # 人物位置由多脑角色决策（move_to）独占维护；物件现状（state_updates）已移除。
             "请输出 JSON：\n"
             "{\n"
             '  "secret_exposures": [{"owner": "秘密归属者", "by": "本轮得知该秘密的角色名", "via": "信息获取方式：六个词里只挑一个填——「看见」「听见」「被告知」「发现物证」「自述」「承认」；不要写成两个词的组合", "evidence": "本轮叙事原文片段"}],\n'
             '  "secret_suspicions": [{"owner": "秘密归属者", "by": "本轮起了疑心的角色名", "evidence": "本轮叙事原文片段（引发怀疑的那句话/那个细节）"}],\n'
-            '  "handle_releases": [{"owner": "秘密归属者", "from": "失去把柄的人", "to": "接过把柄的人（彻底失去则填空字符串）", "evidence": "本轮叙事原文片段"}],\n'
-            '  "location_updates": [{"who": "角色名", "place": "该角色本轮结束时所在的具体地点"}],\n'
-            '  "state_updates": [{"subject": "对象（如某道门、某件物品、某人的伤）", "value": "当前状态一句话"}]\n'
+            '  "handle_releases": [{"owner": "秘密归属者", "from": "失去把柄的人", "to": "接过把柄的人（彻底失去则填空字符串）", "evidence": "本轮叙事原文片段"}]\n'
             "}\n"
             # 秘密「发现物证」的判界（2026-11-15，物证漏记修复）。此前 exposures 条写
             # 「只是提到相关物品，都不算」，suspicions 条又把「发现了与旧事相关的物品或痕迹」
@@ -972,23 +947,17 @@ def reflect(sid, reply, directive=""):
             "- evidence 逐字照抄本轮叙事的一段连续原文，照抄不到就不要填（核验不过即丢弃）。"
             "反例触发词：改写概括、代词换角色名。\n"
             "- 宁可少填也不要误填：填错会让秘密提前暴露或让把柄凭空失效。\n"
-            "- state_updates 填当前状态的最新值，只填本轮有变化的对象（状态被解除也算变化）；"
-            "subject 沿用「既有状态键」的名字，同一对象直接覆盖、不造同义新键；"
-            "人物位置不写进这里（走 location_updates）。"
-            "反例触发词：角色裸名、情绪类泛称、把「谁在哪里」塞进物件键。\n"
-            "- location_updates 给本轮正文写到的角色各报一条当前位置：写到的必报（人没动也报，"
-            "未点明具体处就报当前场景基准处），who 用「在场角色」里的正式名字；"
-            "正文没写到的不报、不替他占位；每角色只报一条。"
-            "place 写叙事末尾他实际所处的具体地点（点明班次/站位就报具体），不写「外面」「那边」这类泛称。"
-            "反例触发词：替没出场的人报基准处、泛称地点、同一角色报两条。"
-            "「翻窗逃到隔壁单元」这类还会回来的暂时逃离不填。\n"
         )},
     ]
     try:
-        raw = llm.complete(prompt, max_tokens=REFLECT_MAX_TOKENS, temperature=0.3,
-                           timeout=120, frequency_penalty=0.0, presence_penalty=0.0)
-    except Exception:
-        logger.warn("director", "纪官调用失败，本轮状态未回写")
+        st_c = llm.load_store().get("entities", {}).get("chronicler", {})
+        c_temp = None if st_c.get("temperature") is not None else 0.3
+        c_max = None if st_c.get("max_tokens") is not None else REFLECT_MAX_TOKENS
+        raw = llm.complete(prompt, max_tokens=c_max, temperature=c_temp,
+                           timeout=120, frequency_penalty=0.0, presence_penalty=0.0,
+                           entity_id="chronicler")
+    except Exception as exc:
+        logger.warn("director", "纪官调用失败，本轮状态未回写：" + str(exc))
         _log_reflect_failure(sid, (snap.get("scene") or {}).get("round", 0), "call_failed")
         return snap
     data = _extract_json(raw)
@@ -1120,30 +1089,8 @@ def reflect(sid, reply, directive=""):
                     s, frm, to, snap["scene"]["round"], present):
                 break
 
-    # 事实保全：常量只增不改（须逐字举证），状态覆盖式刷新。
-    # 状态层：当前值的覆盖式刷新（回合数取容错写法——缺键不该让整轮回写失败）
-    rd = (snap.get("scene") or {}).get("round", 0)
-    update_states(snap, _as_dict_list(data.get("state_updates")), rd)
-    # 人物位置：独立唯一真相源，与状态键分离（见 update_locations 说明）。
-    # 同样按正文举证：纪官会把没出场的名册成员报进 location_updates（v2.1.2 实证，
-    # 有配角被报成本轮场景），那种记录会把下一轮的分场带偏。
-    update_locations(snap, [x for x in _as_dict_list(data.get("location_updates"))
-                            if (x.get("who") or "").strip() in _spoken], rd)
-    # 兜底（v0.31.1，v2.1.1 收窄到「正文写到的人」）：对仍无位置记录的角色，用 scene.place
-    # 填最小正确值。位置是物理事实而非猜测——但 v2.1.0 起 present 是**名册**（全员），
-    # 对全名册兜底等于把正文没写的人也搬进这一场：寝殿独处那一轮，六个人全被记在寝殿，
-    # 下一轮 [本轮场面] 就照着错的记录分场。故判据为「本轮正文或指令点到过这个名字」，
-    # 没点到的人留空，由 [本轮场面] 的「位置未更新」如实交代。
-    _scene_place = ((snap.get("scene") or {}).get("place") or "").strip()
-    if _scene_place:
-        _loc = snap.setdefault("locations", {})
-        for _who in present:
-            if _who not in _spoken:
-                continue
-            _n = _STATE_NOISE.sub("", _who)
-            if any(_STATE_NOISE.sub("", k) == _n for k in _loc):
-                continue
-            _loc[_who] = {"place": _scene_place, "round": rd}
+    # 物件现状（state_updates）已移除；人物位置（locations）由多脑角色决策 move_to 独占维护，
+    # 纪官不再从散文反推位置与物件状态，专注秘密与把柄簿记。
 
     # 场景（地点/时间/天气）不再由纪官反推（2026-11-08 引擎瘦身）：场景是导演指令的
     # 领域，纪官从正文猜场景等于让正文去改导演的设定；它与 scene 层的规则判定并存时，
